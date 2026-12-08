@@ -1,0 +1,79 @@
+# Bit's Battle (`bits-battle`)
+
+![Bit's Battle 3D WebGPU Diorama View](./docs/inferno-foundry-3d.png)
+
+**Bit's Battle** is a mobile-first **Rust + WebAssembly + WebGPU** 3D / HD-2D grid puzzle game and engine. It pairs tick-accurate classic MSCC (`CHIPS.EXE`) simulation rules and binary `.DAT` / `.CCL` levelset support with a complete modern 3D graphical upgrade:
+
+- **128×128 Procedural HD Sprites & PBR Normal-Mapped Tiles**: Pure-Rust 128-layer SDF/procedural `Rgba8UnormSrgb` albedo + Sobel-derived normal, roughness, and emissive texture arrays generated at startup with zero copyrighted external assets.
+- **3D Architecture, Liquids & Physics**:
+  - Extruded 3D bevelled stone/metal walls, pneumatic hydraulic toggle walls & doors, raised 3D ice corner bumpers, translucent energy panels, and scrolling neon conveyors.
+  - Recessed 3D water and magma basins driven by a live **96×96 2D shallow-water ripple solver** (`FluidField`) with Fresnel reflections, shoreline foam, and caustics.
+  - Tumbling **3D rigid-body debris shards** on bomb blasts, dirt digging, door unlocks, and heavy water splashes.
+  - Persistent **projected surface decals** (bomb scorch craters, water splash rings, toxic blob slime trails, and frost skids).
+- **Volumetric Flames, Fire-Lit Smoke, Sparks & Fog**:
+  - Up to **6,144 GPU-instanced particles** including blackbody turbulent flames, fire-illuminated billowing smoke plumes, ballistic sparks, specular water droplets, quantum portal motes, and dust clouds.
+  - Dynamic 24-light point-light clustering, exponential depth fog, creeping FBM dungeon ground mist, and ACES filmic sRGB tonemapping in WGSL.
+- **4 Switchable Camera Modes**:
+  - **Diorama** (3/4 HD-2D perspective tilt) · **2D HD** (top-down orthographic) · **Chase 3D** (third-person follow) · **1st-Person** (corridor eye-cam with visor lantern).
+- **Mobile-First Controls & Audio**:
+  - Safe-area responsive viewport (`100dvw` × `100dvh`), tactile slide-capable thumb D-pad, 1-finger directional swipe, 3D ray-picked tap-to-walk on the board, 2-finger pinch-to-zoom & orbit, keyboard (`WASD`/Arrows, `C` or `1–4` camera switch, `R` restart), client-side drag-and-drop `.DAT` / `.CCL` loading & `.CCL` export, and a 15-cue procedural WebAudio synthesizer.
+- **Authentic Classic Puzzle Compatibility**:
+  - Implements the exact 112-entry `TileTable`, `110 ms` even/odd tick cadence, half-speed `Teeth` & `Blob`, all 9 creature AI rules, `SlipLoop` ice/force deflections, trap/cloner/tank wiring, reverse-order teleporters, and 16-bit MS CRT LCG RNG—grounded against the community [`magical/CHIPS.EXE`](https://github.com/magical/CHIPS.EXE) disassembly specification.
+  - Ships with an original 6-level 3D Showcase Pack (*Silicon Sanctuary*, *Inferno Foundry*, *Cryo & Conveyor Lab*, *Aqua Reactor*, *Automaton Factory*, *Menagerie Gauntlet*).
+
+## Quick Start
+
+### Prerequisites
+- Rust (`1.87+`) with the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`)
+- [`wasm-pack`](https://rustwasm.github.io/wasm-pack/)
+- A WebGPU-enabled desktop or mobile browser (Chrome, Edge, Safari 18+, or Firefox Nightly)
+
+### Test, Build & Serve Locally
+
+```bash
+# Run MSCC simulation, .CCL RLE round-trip, and native GPU WGSL validation tests
+cargo test
+
+# Compile optimized release WebAssembly + WebGPU package into ./web/pkg
+./build_web.sh
+
+# Serve locally (127.0.0.1 provides the secure context required by WebGPU)
+python3 -m http.server 8790 --bind 127.0.0.1 --directory ./web
+```
+
+Then open `http://127.0.0.1:8790/` on desktop or mobile.
+
+## Controls
+
+| Input | Action |
+| :--- | :--- |
+| **Thumb D-Pad** / **Swipe** / **WASD** / **Arrows** | Move Bit (supports hold-repeat & thumb-sliding across pads) |
+| **Tap / Click on 3D Board** | Ray-picked 3D tap-to-walk |
+| **2-Finger Pinch & Drag** (or **Right-Drag** / **Orbit** pill) | Zoom & orbit 3D camera |
+| **`C`** or **`1`–`4`** (or bottom camera pills) | Switch between **Diorama**, **2D HD**, **Chase 3D**, and **1st-Person** |
+| **`R`** | Restart current level |
+| **`M`** | Toggle synthesized WebAudio SFX |
+| **Top Level Pill** or **Drag & Drop `.DAT` / `.CCL`** | Switch levels, enter passwords, load external level packs, or export `.CCL` |
+
+## Project Structure
+
+```text
+src/
+  lib.rs          # wasm-bindgen BitsBattleEngine entry point & 110ms tick accumulator
+  tiles.rs        # Tile IDs (0x00..=0x6F), directions, death autopsies, and sound cues
+  dat_parser.rs   # Binary RLE .DAT / .CCL levelset decoder & encoder
+  mscc.rs         # Tick-accurate MSCC simulation (DoTick, MonsterLoop, SlipLoop, TileTable)
+  levels.rs       # Built-in 6-level original 3D Showcase Pack
+  assets.rs       # Procedural 128x128 x 128-layer HD Albedo + PBR Normal/Roughness/Emissive generator
+  physics_fx.rs   # 96x96 shallow-water wave solver, 3D debris physics, particles & decals
+  renderer.rs     # Pure-Rust wgpu 3D/HD-2D multi-pass renderer & dynamic light clustering
+  shaders.wgsl    # WGSL PBR, animated liquid caustics, sprite, volumetric flame/smoke & fog shaders
+web/
+  index.html      # Mobile-first safe-area HUD & native <dialog> modals
+  styles.css      # Container-query responsive glassmorphic UI
+  app.js          # Multi-touch D-pad/gesture controller, .DAT/.CCL loader & WebAudio synth
+```
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

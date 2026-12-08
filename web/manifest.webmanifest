@@ -1,0 +1,10 @@
+{
+  "name": "Bit's Battle · 3D WebGPU",
+  "short_name": "Bit's Battle",
+  "description": "Mobile-first Rust + WebAssembly + WebGPU 3D/HD-2D grid puzzle engine compatible with classic .DAT/.CCL levelsets",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#090c15",
+  "theme_color": "#090c15"
+}

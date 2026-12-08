@@ -1,0 +1,38 @@
+[package]
+name = "bits-battle"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/pipebrain/bits-battle"
+description = "Bit's Battle — Mobile-first Rust + WebAssembly + WebGPU 3D/HD-2D puzzle engine compatible with classic MSCC .DAT/.CCL levelsets"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.34"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+wgpu = { version = "31", default-features = false, features = ["std", "webgpu", "wgsl"] }
+web-sys = { version = "0.3", features = [
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "Navigator",
+    "Performance",
+    "Window",
+    "console",
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["std", "metal", "wgsl"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

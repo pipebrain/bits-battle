@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#090c15" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Bit's Battle · Rust + WebGPU 3D Engine</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <main class="hud-shell" id="appStage">
+    <canvas id="gpuCanvas" aria-label="Bit's Battle 3D WebGPU Game Board"></canvas>
+
+    <!-- Edge-to-edge Safe-Area Top Dock (auto-stacks HUD + Inventory on narrow 390px mobile viewports) -->
+    <div class="top-dock">
+    <header class="top-hud">
+      <div class="brand-level-group">
+        <button type="button" class="pill-btn level-trigger" id="openLevelsBtn" aria-label="Open level selector and .DAT / .CCL loader">
+          <span class="badge-num" id="hudLevelBadge">L1</span>
+          <span class="level-name" id="hudLevelTitle">Silicon Sanctuary</span>
+        </button>
+      </div>
+
+      <div class="counters-group" role="status" aria-live="polite">
+        <div class="stat-chip chips-stat" title="Chips Remaining">
+          <span class="stat-icon" aria-hidden="true">◈</span>
+          <span class="stat-label">BITS</span>
+          <strong class="stat-val" id="hudChipsLeft">0</strong>
+        </div>
+        <div class="stat-chip time-stat" title="Time Remaining">
+          <span class="stat-icon" aria-hidden="true">⏱</span>
+          <span class="stat-label">TIME</span>
+          <strong class="stat-val" id="hudTimeLeft">---</strong>
+        </div>
+      </div>
+
+      <div class="actions-group">
+        <button type="button" class="icon-btn" id="restartBtn" aria-label="Restart current level" title="Restart Level (R)">
+          <span aria-hidden="true">↻</span>
+        </button>
+        <button type="button" class="icon-btn" id="camCycleBtn" aria-label="Switch 3D/2D camera mode" title="Switch Camera (C)">
+          <span id="camModeLabel">3D</span>
+        </button>
+        <button type="button" class="icon-btn" id="soundBtn" aria-label="Toggle synthesized audio" aria-pressed="true" title="Toggle Audio (M)">
+          <span id="soundIcon" aria-hidden="true">🔊</span>
+        </button>
+        <button type="button" class="icon-btn" id="openFxBtn" aria-label="Open 3D graphics and controls settings" title="3D FX &amp; Settings">
+          <span aria-hidden="true">✨</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Compact Inventory Strip (Keys + Boots) -->
+    <aside class="inventory-strip" aria-label="Inventory">
+      <div class="inv-slot key-blue" id="invKeyBlue" data-active="false" title="Blue Keys">
+        <span class="inv-dot" aria-hidden="true">🔑</span>
+        <span class="inv-count" id="cntKeyBlue">0</span>
+      </div>
+      <div class="inv-slot key-red" id="invKeyRed" data-active="false" title="Red Keys">
+        <span class="inv-dot" aria-hidden="true">🔑</span>
+        <span class="inv-count" id="cntKeyRed">0</span>
+      </div>
+      <div class="inv-slot key-green" id="invKeyGreen" data-active="false" title="Green Master Key">
+        <span class="inv-dot" aria-hidden="true">🔑</span>
+        <span class="inv-count" id="cntKeyGreen">0</span>
+      </div>
+      <div class="inv-slot key-yellow" id="invKeyYellow" data-active="false" title="Yellow Keys">
+        <span class="inv-dot" aria-hidden="true">🔑</span>
+        <span class="inv-count" id="cntKeyYellow">0</span>
+      </div>
+      <span class="inv-sep" aria-hidden="true"></span>
+      <div class="inv-slot boot-slot" id="invBootFlipper" data-active="false" title="Flippers (Swim in Water)">🏊</div>
+      <div class="inv-slot boot-slot" id="invBootFire" data-active="false" title="Fire Boots (Walk on Fire)">🔥</div>
+      <div class="inv-slot boot-slot" id="invBootSkate" data-active="false" title="Ice Skates (Grip on Ice)">⛸</div>
+      <div class="inv-slot boot-slot" id="invBootSuction" data-active="false" title="Suction Boots (Resist Force Floors)">🧲</div>
+    </aside>
+    </div>
+
+    <!-- Live Hint Toast (shown automatically when stepping on '?' Hint tile) -->
+    <section class="hint-banner" id="hintBanner" hidden aria-live="polite">
+      <strong class="hint-tag">HINT</strong>
+      <p id="hintText"></p>
+    </section>
+
+    <!-- Death / Level Victory Overlay Card -->
+    <section class="outcome-card" id="outcomeCard" hidden aria-live="assertive">
+      <h2 id="outcomeHeading">Level Complete!</h2>
+      <p id="outcomeBody"></p>
+      <div class="outcome-actions">
+        <button type="button" class="primary-btn" id="outcomePrimaryBtn">Next Level</button>
+        <button type="button" class="ghost-btn" id="outcomeRetryBtn">Play Again</button>
+      </div>
+    </section>
+
+    <!-- Loading / WebGPU Error Banner -->
+    <section class="boot-overlay" id="bootOverlay">
+      <div class="boot-box">
+        <h1>Bit's Battle · 3D WebGPU</h1>
+        <p id="bootMessage">Initializing Rust WASM + 128×128 PBR Texture Arrays &amp; WGSL Pipelines…</p>
+      </div>
+    </section>
+
+    <!-- Mobile-First Bottom Touch Deck (Thumb D-Pad + Camera Pill Switcher + Orbit/Zoom) -->
+    <footer class="bottom-deck">
+      <div class="camera-bar" role="group" aria-label="Camera View Modes">
+        <button type="button" class="cam-pill" data-cam="0" aria-pressed="true">Diorama</button>
+        <button type="button" class="cam-pill" data-cam="1" aria-pressed="false">2D HD</button>
+        <button type="button" class="cam-pill" data-cam="2" aria-pressed="false">Chase 3D</button>
+        <button type="button" class="cam-pill" data-cam="3" aria-pressed="false">1st-Person</button>
+        <button type="button" class="cam-pill orbit-toggle" id="dragOrbitToggle" aria-pressed="false" title="Toggle 1-finger drag to orbit 3D camera vs swipe/tap movement">Orbit</button>
+      </div>
+
+      <div class="dpad-cluster" id="dpadCluster" role="group" aria-label="Directional Pad">
+        <button type="button" class="dpad-btn dpad-up" data-dir="0" aria-label="Move Up">▲</button>
+        <button type="button" class="dpad-btn dpad-left" data-dir="1" aria-label="Move Left">◀</button>
+        <button type="button" class="dpad-btn dpad-right" data-dir="3" aria-label="Move Right">▶</button>
+        <button type="button" class="dpad-btn dpad-down" data-dir="2" aria-label="Move Down">▼</button>
+        <div class="dpad-center" aria-hidden="true"></div>
+      </div>
+    </footer>
+  </main>
+
+  <!-- Native Modal Dialog: Level Picker & .DAT / .CCL Loader -->
+  <dialog id="levelsDialog" closedby="any" aria-labelledby="levelsDialogTitle">
+    <div class="dialog-header">
+      <h1 id="levelsDialogTitle">Levels &amp; .DAT / .CCL Loader</h1>
+      <form method="dialog">
+        <button value="close" class="icon-btn" aria-label="Close levels dialog" autofocus>✕</button>
+      </form>
+    </div>
+
+    <div class="dialog-section">
+      <p class="dialog-sub">
+        Play the built-in 6-level <strong>Bit's Battle</strong> 3D Showcase Pack or load any classic <code>.DAT</code> / community <code>.CCL</code> puzzle pack directly on-device (100% client-side Rust WASM).
+      </p>
+      <div class="file-row">
+        <label class="primary-btn file-label">
+          <span>📂 Load .DAT / .CCL Pack</span>
+          <input type="file" id="datFileInput" accept=".dat,.ccl,.DAT,.CCL" hidden />
+        </label>
+        <button type="button" class="ghost-btn" id="restoreShowcaseBtn">★ Built-in Showcase</button>
+        <button type="button" class="ghost-btn" id="exportCclBtn">⬇ Export .CCL</button>
+      </div>
+      <div class="password-row">
+        <input type="text" id="passwordInput" maxlength="12" placeholder="Jump by level # or password (e.g. MAGMA)" aria-label="Level number or password" />
+        <button type="button" class="ghost-btn" id="passwordGoBtn">Go</button>
+      </div>
+      <p class="pack-meta" id="packMetaLabel"></p>
+    </div>
+
+    <div class="level-grid" id="levelListContainer" role="region" aria-label="Available Levels" tabindex="0"></div>
+  </dialog>
+
+  <!-- Native Modal Dialog: 3D Graphical Upgrade & Controls Inspector -->
+  <dialog id="fxDialog" closedby="any" aria-labelledby="fxDialogTitle">
+    <div class="dialog-header">
+      <h1 id="fxDialogTitle">3D Engine &amp; FX Settings</h1>
+      <form method="dialog">
+        <button value="close" class="icon-btn" aria-label="Close graphics settings" autofocus>✕</button>
+      </form>
+    </div>
+
+    <div class="dialog-section fx-controls">
+      <label class="switch-row">
+        <input type="checkbox" id="chkLiquids" checked />
+        <span><strong>3D Shallow-Water Liquids</strong> — Interactive 96×96 ripple waves, Fresnel &amp; caustics</span>
+      </label>
+      <label class="switch-row">
+        <input type="checkbox" id="chkParticles" checked />
+        <span><strong>Volumetric Flames, Smoke &amp; Sparks</strong> — Buoyant fire tongues, fire-lit smoke &amp; splash drops</span>
+      </label>
+      <label class="switch-row">
+        <input type="checkbox" id="chkFog" checked />
+        <span><strong>Atmospheric &amp; Ground-Mist Fog</strong> — Exponential depth fog &amp; creeping dungeon mist</span>
+      </label>
+      <label class="switch-row">
+        <input type="checkbox" id="chkDecals" checked />
+        <span><strong>Persistent Surface Decals</strong> — Bomb scorch craters, water splash rings &amp; slime trails</span>
+      </label>
+      <label class="switch-row">
+        <input type="checkbox" id="chkCamRelative" checked />
+        <span><strong>Camera-Relative Controls in 3D</strong> — Align Up/Down/Left/Right with current 3D view</span>
+      </label>
+      <label class="switch-row">
+        <input type="checkbox" id="chkShowDpad" checked />
+        <span><strong>Show On-Screen Thumb D-Pad</strong> — Tactile slide-capable directional pad</span>
+      </label>
+
+      <div class="zoom-row">
+        <button type="button" class="ghost-btn" id="zoomInBtn">Zoom +</button>
+        <button type="button" class="ghost-btn" id="zoomOutBtn">Zoom −</button>
+        <button type="button" class="ghost-btn" id="resetCamBtn">Reset Camera</button>
+      </div>
+
+      <div class="telemetry-bar" id="fxTelemetry">
+        FPS: -- · Particles: 0 · 3D Debris: 0 · Decals: 0
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

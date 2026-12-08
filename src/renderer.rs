@@ -1,0 +1,2255 @@
+//! Pure-Rust `wgpu` 3D / HD-2D Renderer for Chip's Challenge.
+//! Builds 3D extruded architecture, hydraulic doors/toggle walls, recessed 3D shallow-water ripple
+//! meshes, scrolling conveyors, projected surface decals, 2.5D normal-mapped HD sprites, 3D rigid-body
+//! debris, dynamic point-light clustering, volumetric fog, and instanced fire/smoke/spark particles.
+
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+
+use crate::assets::{GeneratedAtlas, LAYER_BASIN_SIDE, LAYER_WALL_SIDE};
+use crate::dat_parser::BOARD_SIZE;
+use crate::mscc::MsccGame;
+use crate::physics_fx::{FLUID_SUB, MAX_PARTICLES, ParticleKind, PhysicsFxWorld};
+use crate::tiles::{
+    Dir, MonsterKind, is_boot, is_chip, is_key, is_monster, is_swimming_chip, monster_kind, tile,
+};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
+
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const MAX_WORLD_VERTS: usize = 131_072;
+const MAX_LIGHTS: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CameraMode {
+    Diorama = 0,
+    TopDown2D = 1,
+    Chase3D = 2,
+    FirstPerson3D = 3,
+}
+
+impl CameraMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => CameraMode::TopDown2D,
+            2 => CameraMode::Chase3D,
+            3 => CameraMode::FirstPerson3D,
+            _ => CameraMode::Diorama,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RenderSettings {
+    pub camera_mode: CameraMode,
+    pub zoom: f32,        // 0.5 .. 2.2
+    pub orbit_yaw: f32,   // radians offset in Diorama / Chase
+    pub pitch_bias: f32,  // radians pitch tweak
+    pub fog_enabled: bool,
+    pub particles_enabled: bool,
+    pub liquids_enabled: bool,
+    pub decals_enabled: bool,
+}
+
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            camera_mode: CameraMode::Diorama,
+            zoom: 1.0,
+            orbit_yaw: 0.0,
+            pitch_bias: 0.0,
+            fog_enabled: true,
+            particles_enabled: true,
+            liquids_enabled: true,
+            decals_enabled: true,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct SceneUniforms {
+    pub view_proj: [[f32; 4]; 4],
+    pub cam_pos: [f32; 4],
+    pub cam_right: [f32; 4],
+    pub cam_up: [f32; 4],
+    pub sun_dir: [f32; 4],
+    pub fog_color: [f32; 4],
+    pub lights_pos_rad: [[f32; 4]; MAX_LIGHTS],
+    pub lights_col_int: [[f32; 4]; MAX_LIGHTS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct WorldVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub layer: u32,
+    pub flags: u32,
+}
+
+impl WorldVertex {
+    const ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Float32x4,
+        4 => Uint32,
+        5 => Uint32,
+    ];
+
+    fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<WorldVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &Self::ATTRS,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct ParticleGpuInstance {
+    pub center: [f32; 3],
+    pub size: f32,
+    pub color: [f32; 4],
+    pub life_ratio: f32,
+    pub kind: u32,
+    pub seed: f32,
+}
+
+impl ParticleGpuInstance {
+    const ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32,
+        2 => Float32x4,
+        3 => Float32,
+        4 => Uint32,
+        5 => Float32,
+    ];
+
+    fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<ParticleGpuInstance>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &Self::ATTRS,
+        }
+    }
+}
+
+pub struct WgpuRenderer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    depth_view: wgpu::TextureView,
+
+    scene_buf: wgpu::Buffer,
+    scene_bind_group: wgpu::BindGroup,
+
+    opaque_pipeline: wgpu::RenderPipeline,
+    water_pipeline: wgpu::RenderPipeline,
+    sprite_pipeline: wgpu::RenderPipeline,
+    decal_pipeline: wgpu::RenderPipeline,
+    smoke_particle_pipeline: wgpu::RenderPipeline,
+    glow_particle_pipeline: wgpu::RenderPipeline,
+
+    world_vbuf: wgpu::Buffer,
+    particle_ibuf: wgpu::Buffer,
+
+    // Scratch CPU batching buffers (reused every frame without allocation)
+    opaque_verts: Vec<WorldVertex>,
+    water_verts: Vec<WorldVertex>,
+    sprite_verts: Vec<WorldVertex>,
+    decal_verts: Vec<WorldVertex>,
+    smoke_insts: Vec<ParticleGpuInstance>,
+    glow_insts: Vec<ParticleGpuInstance>,
+
+    pub settings: RenderSettings,
+    smooth_focus: Vec3,
+    smooth_cam_pos: Vec3,
+    last_inv_view_proj: Mat4,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl WgpuRenderer {
+    #[cfg(target_arch = "wasm32")]
+    pub async fn create_from_canvas(
+        canvas: web_sys::HtmlCanvasElement,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::BROWSER_WEBGPU,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+
+        let surface = instance
+            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+            .map_err(|e| format!("Failed to create WebGPU surface: {e:?}"))?;
+
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("No compatible WebGPU adapter found: {e:?}"))?;
+
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("chips3d-device"),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("Failed to request WebGPU device: {e:?}"))?;
+
+        device.on_uncaptured_error(std::sync::Arc::new(|err: wgpu::Error| {
+            web_sys::console::error_1(&format!("[WebGPU Validation] {err}").into());
+        }));
+
+        let w = width.max(64);
+        let h = height.max(64);
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .first()
+            .copied()
+            .unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: w,
+            height: h,
+            desired_maximum_frame_latency: 2,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+            view_formats: vec![],
+        };
+        surface.configure(&device, &config);
+
+        Ok(Self::init_pipelines(surface, device, queue, config))
+    }
+
+    fn init_pipelines(
+        surface: wgpu::Surface<'static>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        config: wgpu::SurfaceConfiguration,
+    ) -> Self {
+        let depth_view = create_depth_view(&device, config.width, config.height);
+
+        // Generate procedural 128x128 x 128-layer HD Albedo + PBR Normal/Roughness/Emissive Texture Arrays
+        let atlas = GeneratedAtlas::generate();
+        let tex_extent = wgpu::Extent3d {
+            width: atlas.width,
+            height: atlas.height,
+            depth_or_array_layers: atlas.layers,
+        };
+
+        let albedo_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("chips-albedo-array"),
+            size: tex_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &albedo_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &atlas.albedo,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(atlas.width * 4),
+                rows_per_image: Some(atlas.height),
+            },
+            tex_extent,
+        );
+
+        let material_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("chips-material-array"),
+            size: tex_extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &material_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &atlas.material,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(atlas.width * 4),
+                rows_per_image: Some(atlas.height),
+            },
+            tex_extent,
+        );
+
+        let array_view_desc = wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        };
+        let albedo_view = albedo_tex.create_view(&array_view_desc);
+        let material_view = material_tex.create_view(&array_view_desc);
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("chips-hd-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        let scene_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scene-uniform-buf"),
+            size: std::mem::size_of::<SceneUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene-bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&albedo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&material_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("chips3d-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("chips3d-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+
+        let make_world_pipeline = |label: &str,
+                                   fs_entry: &str,
+                                   blend: Option<wgpu::BlendState>,
+                                   depth_write: bool,
+                                   cull: Option<wgpu::Face>,
+                                   depth_bias: i32| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_world"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(WorldVertex::layout())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: cull,
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(depth_write),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: depth_bias,
+                        slope_scale: if depth_bias != 0 { -1.0 } else { 0.0 },
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs_entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: config.format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let opaque_pipeline =
+            make_world_pipeline("opaque-world", "fs_world", None, true, None, 0);
+        let water_pipeline = make_world_pipeline(
+            "water-liquid",
+            "fs_world",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
+            None,
+            0,
+        );
+        let sprite_pipeline = make_world_pipeline(
+            "hd2d-sprites",
+            "fs_sprite_cutout",
+            None,
+            true,
+            None,
+            0,
+        );
+        let decal_pipeline = make_world_pipeline(
+            "surface-decals",
+            "fs_alpha_decal",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
+            None,
+            -2,
+        );
+
+        let make_particle_pipeline = |label: &str, fs_entry: &str, blend: wgpu::BlendState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_particle"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(ParticleGpuInstance::layout())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs_entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: config.format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let smoke_particle_pipeline = make_particle_pipeline(
+            "smoke-particles",
+            "fs_particle_smoke",
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+        let premul_glow_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let glow_particle_pipeline = make_particle_pipeline(
+            "glow-flame-particles",
+            "fs_particle_glow",
+            premul_glow_blend,
+        );
+
+        let world_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("world-dynamic-vbuf"),
+            size: (MAX_WORLD_VERTS * std::mem::size_of::<WorldVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let particle_ibuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particle-dynamic-ibuf"),
+            size: (MAX_PARTICLES * std::mem::size_of::<ParticleGpuInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let w = config.width;
+        let h = config.height;
+        Self {
+            surface,
+            device,
+            queue,
+            config,
+            depth_view,
+            scene_buf,
+            scene_bind_group,
+            opaque_pipeline,
+            water_pipeline,
+            sprite_pipeline,
+            decal_pipeline,
+            smoke_particle_pipeline,
+            glow_particle_pipeline,
+            world_vbuf,
+            particle_ibuf,
+            opaque_verts: Vec::with_capacity(32_768),
+            water_verts: Vec::with_capacity(16_384),
+            sprite_verts: Vec::with_capacity(8_192),
+            decal_verts: Vec::with_capacity(8_192),
+            smoke_insts: Vec::with_capacity(2_048),
+            glow_insts: Vec::with_capacity(4_096),
+            settings: RenderSettings::default(),
+            smooth_focus: Vec3::new(16.5, 0.2, 16.5),
+            smooth_cam_pos: Vec3::new(16.5, 9.0, 23.5),
+            last_inv_view_proj: Mat4::IDENTITY,
+            width: w,
+            height: h,
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let w = width.max(64);
+        let h = height.max(64);
+        if self.width == w && self.height == h {
+            return;
+        }
+        self.width = w;
+        self.height = h;
+        self.config.width = w;
+        self.config.height = h;
+        self.surface.configure(&self.device, &self.config);
+        self.depth_view = create_depth_view(&self.device, w, h);
+    }
+
+    pub fn snap_camera_to_chip(&mut self, fx: &PhysicsFxWorld) {
+        let (cx, cz, _) = fx.chip_move.current_pos();
+        self.smooth_focus = Vec3::new(cx, 0.25, cz);
+        self.smooth_cam_pos = Vec3::new(cx, 8.5, cz + 6.5);
+    }
+
+    /// Unproject normalized canvas coordinates `ndc_x, ndc_y in [-1..1]` onto the `y = 0` board plane.
+    pub fn pick_board_tile(&self, ndc_x: f32, ndc_y: f32) -> Option<(i32, i32)> {
+        let near = self.last_inv_view_proj * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let far = self.last_inv_view_proj * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        if near.w.abs() < 1e-6 || far.w.abs() < 1e-6 {
+            return None;
+        }
+        let p0 = near.truncate() / near.w;
+        let p1 = far.truncate() / far.w;
+        let dir = p1 - p0;
+        if dir.y.abs() < 1e-5 {
+            return None;
+        }
+        let t = -p0.y / dir.y;
+        if t < 0.0 {
+            return None;
+        }
+        let hit = p0 + dir * t;
+        let tx = hit.x.floor() as i32;
+        let ty = hit.z.floor() as i32;
+        if (0..BOARD_SIZE as i32).contains(&tx) && (0..BOARD_SIZE as i32).contains(&ty) {
+            Some((tx, ty))
+        } else {
+            None
+        }
+    }
+
+    pub fn render(&mut self, dt: f32, game: &MsccGame, fx: &PhysicsFxWorld) {
+        let surface_tex = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                return;
+            }
+            _ => return,
+        };
+
+        let frame_view = surface_tex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        // 1. Update Camera & Gather Dynamic Point Lights
+        let (chip_wx, chip_wz, chip_hop) = fx.chip_move.current_pos();
+        let chip_pos = Vec3::new(chip_wx, 0.25 + chip_hop * 0.14, chip_wz) + fx.bump_offset;
+        let follow_lerp = 1.0 - (-dt.clamp(0.001, 0.05) * 12.0).exp();
+        self.smooth_focus = self.smooth_focus.lerp(chip_pos, follow_lerp);
+
+        let aspect = (self.width as f32 / self.height.max(1) as f32).max(0.25);
+        // Adapt camera distance gently on narrow portrait mobile screens so >=9 tiles stay visible!
+        let portrait_scale = if aspect < 1.0 {
+            (1.0 / aspect).powf(0.42)
+        } else {
+            1.0
+        };
+        let zoom = self.settings.zoom.clamp(0.45, 2.4);
+
+        let shake = if fx.camera_shake > 0.001 {
+            Vec3::new(
+                (fx.time * 47.0).sin() * fx.camera_shake * 0.18,
+                (fx.time * 59.0).cos() * fx.camera_shake * 0.12,
+                (fx.time * 53.0).sin() * fx.camera_shake * 0.18,
+            )
+        } else {
+            Vec3::ZERO
+        };
+
+        let (cam_eye, cam_target, cam_up_hint, fov_y) = match self.settings.camera_mode {
+            CameraMode::Diorama => {
+                let dist = 9.2 * zoom * portrait_scale;
+                let pitch = (0.94 + self.settings.pitch_bias).clamp(0.45, 1.42);
+                let yaw = self.settings.orbit_yaw;
+                let offset = Vec3::new(
+                    yaw.sin() * pitch.cos() * dist,
+                    pitch.sin() * dist,
+                    yaw.cos() * pitch.cos() * dist,
+                );
+                let target = self.smooth_focus + shake;
+                self.smooth_cam_pos = self.smooth_cam_pos.lerp(target + offset, follow_lerp);
+                (self.smooth_cam_pos, target, Vec3::Y, 45.0f32.to_radians())
+            }
+            CameraMode::TopDown2D => {
+                let dist = 16.5 * zoom * portrait_scale;
+                // Clamp center so 9x9..11x11 stays framed inside 32x32 board like MSCC
+                let fx_clamped = self.smooth_focus.x.clamp(4.5, 27.5);
+                let fz_clamped = self.smooth_focus.z.clamp(4.5, 27.5);
+                let target = Vec3::new(fx_clamped, 0.0, fz_clamped) + shake;
+                let eye = target + Vec3::new(0.0, dist, 0.001);
+                self.smooth_cam_pos = eye;
+                (eye, target, Vec3::NEG_Z, 32.0f32.to_radians())
+            }
+            CameraMode::Chase3D => {
+                let yaw = fx.chip_yaw + self.settings.orbit_yaw;
+                let forward = Vec3::new(yaw.sin(), 0.0, -yaw.cos());
+                let dist = 3.8 * zoom;
+                let height = (2.25 + self.settings.pitch_bias * 1.4).clamp(1.1, 4.5) * zoom;
+                let desired_eye = chip_pos - forward * dist + Vec3::new(0.0, height, 0.0);
+                self.smooth_cam_pos = self.smooth_cam_pos.lerp(desired_eye, follow_lerp);
+                let target = chip_pos + forward * 2.2 + Vec3::new(0.0, 0.35, 0.0) + shake;
+                (self.smooth_cam_pos + shake, target, Vec3::Y, 56.0f32.to_radians())
+            }
+            CameraMode::FirstPerson3D => {
+                let yaw = fx.chip_yaw + self.settings.orbit_yaw;
+                let pitch = (-0.08 - self.settings.pitch_bias * 0.5).clamp(-0.75, 0.55);
+                let forward = Vec3::new(
+                    yaw.sin() * pitch.cos(),
+                    pitch.sin(),
+                    -yaw.cos() * pitch.cos(),
+                );
+                let eye = Vec3::new(chip_pos.x, 0.62 + chip_hop * 0.06, chip_pos.z) + shake;
+                self.smooth_cam_pos = eye;
+                (eye, eye + forward * 4.0, Vec3::Y, 68.0f32.to_radians())
+            }
+        };
+
+        let view = mat4_look_at_rh(cam_eye, cam_target, cam_up_hint);
+        let proj = mat4_perspective_wgpu_rh(fov_y, aspect, 0.12, 90.0);
+        let view_proj = proj * view;
+        self.last_inv_view_proj = view_proj.inverse();
+
+        let forward_dir = (cam_target - cam_eye).normalize_or_zero();
+        let cam_right = forward_dir.cross(cam_up_hint).normalize_or_zero();
+        let cam_up = cam_right.cross(forward_dir).normalize_or_zero();
+
+        let fog_density = if !self.settings.fog_enabled
+            || self.settings.camera_mode == CameraMode::TopDown2D
+        {
+            0.0
+        } else {
+            match self.settings.camera_mode {
+                CameraMode::Diorama => 0.030,
+                CameraMode::Chase3D => 0.045,
+                CameraMode::FirstPerson3D => 0.058,
+                CameraMode::TopDown2D => 0.0,
+            }
+        };
+
+        let (lights_pos_rad, lights_col_int, light_count) =
+            gather_dynamic_lights(game, fx, chip_pos, self.settings.camera_mode);
+
+        let uniforms = SceneUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            cam_pos: [cam_eye.x, cam_eye.y, cam_eye.z, fx.time],
+            cam_right: [
+                cam_right.x,
+                cam_right.y,
+                cam_right.z,
+                self.settings.camera_mode as u8 as f32,
+            ],
+            cam_up: [cam_up.x, cam_up.y, cam_up.z, fog_density],
+            sun_dir: [0.42, 0.84, 0.34, 1.0],
+            fog_color: [0.06, 0.08, 0.13, light_count as f32],
+            lights_pos_rad,
+            lights_col_int,
+        };
+        self.queue
+            .write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        // 2. Build Dynamic Scene Geometry & Particle Instance Batches
+        self.build_scene_batches(game, fx, cam_eye);
+
+        // Concatenate world vertex streams into `world_vbuf`
+        let o_start = 0usize;
+        let o_len = self.opaque_verts.len();
+        let w_start = o_start + o_len;
+        let w_len = self.water_verts.len();
+        let s_start = w_start + w_len;
+        let s_len = self.sprite_verts.len();
+        let d_start = s_start + s_len;
+        let d_len = self.decal_verts.len();
+        let total_verts = (d_start + d_len).min(MAX_WORLD_VERTS);
+
+        if total_verts > 0 {
+            let mut all_verts = Vec::with_capacity(total_verts);
+            all_verts.extend_from_slice(&self.opaque_verts);
+            all_verts.extend_from_slice(&self.water_verts);
+            all_verts.extend_from_slice(&self.sprite_verts);
+            all_verts.extend_from_slice(&self.decal_verts);
+            all_verts.truncate(MAX_WORLD_VERTS);
+            self.queue
+                .write_buffer(&self.world_vbuf, 0, bytemuck::cast_slice(&all_verts));
+        }
+
+        let sm_start = 0usize;
+        let sm_len = self.smoke_insts.len();
+        let gl_start = sm_start + sm_len;
+        let gl_len = self.glow_insts.len();
+        let total_parts = (gl_start + gl_len).min(MAX_PARTICLES);
+
+        if total_parts > 0 {
+            let mut all_parts = Vec::with_capacity(total_parts);
+            all_parts.extend_from_slice(&self.smoke_insts);
+            all_parts.extend_from_slice(&self.glow_insts);
+            all_parts.truncate(MAX_PARTICLES);
+            self.queue
+                .write_buffer(&self.particle_ibuf, 0, bytemuck::cast_slice(&all_parts));
+        }
+
+        // 3. Encode & Submit WebGPU RenderPass
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("chips3d-frame-encoder"),
+            });
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("chips3d-main-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &frame_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.035,
+                            g: 0.048,
+                            b: 0.082,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            rpass.set_bind_group(0, &self.scene_bind_group, &[]);
+
+            if total_verts > 0 {
+                rpass.set_vertex_buffer(0, self.world_vbuf.slice(..));
+
+                if o_len > 0 && o_start + o_len <= total_verts {
+                    rpass.set_pipeline(&self.opaque_pipeline);
+                    rpass.draw(o_start as u32..(o_start + o_len) as u32, 0..1);
+                }
+
+                if s_len > 0 && s_start + s_len <= total_verts {
+                    rpass.set_pipeline(&self.sprite_pipeline);
+                    rpass.draw(s_start as u32..(s_start + s_len) as u32, 0..1);
+                }
+
+                if w_len > 0 && w_start + w_len <= total_verts {
+                    rpass.set_pipeline(&self.water_pipeline);
+                    rpass.draw(w_start as u32..(w_start + w_len) as u32, 0..1);
+                }
+
+                if d_len > 0 && d_start + d_len <= total_verts {
+                    rpass.set_pipeline(&self.decal_pipeline);
+                    rpass.draw(d_start as u32..(d_start + d_len) as u32, 0..1);
+                }
+            }
+
+            if total_parts > 0 && self.settings.particles_enabled {
+                rpass.set_vertex_buffer(0, self.particle_ibuf.slice(..));
+
+                if sm_len > 0 && sm_start + sm_len <= total_parts {
+                    rpass.set_pipeline(&self.smoke_particle_pipeline);
+                    rpass.draw(0..6, sm_start as u32..(sm_start + sm_len) as u32);
+                }
+
+                if gl_len > 0 && gl_start + gl_len <= total_parts {
+                    rpass.set_pipeline(&self.glow_particle_pipeline);
+                    rpass.draw(0..6, gl_start as u32..(gl_start + gl_len) as u32);
+                }
+            }
+        }
+
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(surface_tex);
+    }
+
+    fn build_scene_batches(&mut self, game: &MsccGame, fx: &PhysicsFxWorld, cam_eye: Vec3) {
+        self.opaque_verts.clear();
+        self.water_verts.clear();
+        self.sprite_verts.clear();
+        self.decal_verts.clear();
+        self.smoke_insts.clear();
+        self.glow_insts.clear();
+
+        let is_2d = self.settings.camera_mode == CameraMode::TopDown2D;
+
+        // Cull far offscreen tiles only if zoomed tight, keeping generous radius for shadows & fog
+        let focus = self.smooth_focus;
+        let cull_rad = match self.settings.camera_mode {
+            CameraMode::TopDown2D => 24.0 * self.settings.zoom,
+            _ => 22.0,
+        };
+        let min_tx = ((focus.x - cull_rad).floor() as i32).max(0) as usize;
+        let max_tx = ((focus.x + cull_rad).ceil() as i32).min(BOARD_SIZE as i32 - 1) as usize;
+        let min_ty = ((focus.z - cull_rad).floor() as i32).max(0) as usize;
+        let max_ty = ((focus.z + cull_rad).ceil() as i32).min(BOARD_SIZE as i32 - 1) as usize;
+
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                let idx = ty * BOARD_SIZE + tx;
+                let u = game.upper[idx];
+                let l = game.lower[idx];
+                let x0 = tx as f32;
+                let z0 = ty as f32;
+
+                // Determine underlying base floor/basin tile when an actor, block, or item stands on top
+                let top_is_overlay = is_monster(u)
+                    || is_chip(u)
+                    || is_key(u)
+                    || is_boot(u)
+                    || matches!(
+                        u,
+                        tile::IC_CHIP
+                            | tile::BOMB
+                            | tile::THIEF
+                            | tile::BLOCK
+                            | tile::BLOCK_N
+                            | tile::BLOCK_W
+                            | tile::BLOCK_S
+                            | tile::BLOCK_E
+                            | tile::CHIP_SPLASH
+                            | tile::CHIP_BURNED
+                            | tile::CHIP_BOMBED
+                            | tile::CHIP_EXIT
+                    );
+                let base_tile = if top_is_overlay { l } else { u };
+
+                // 1. Render Base Tile / Recessed Liquid Basin / Extruded Architecture
+                let dyn_h = fx.wall_heights[idx];
+                if is_recessed_water(base_tile) {
+                    push_recessed_basin(&mut self.opaque_verts, x0, z0, tile::WATER, 0, is_2d);
+                    if self.settings.liquids_enabled && !is_2d {
+                        push_animated_water_patch(&mut self.water_verts, tx, ty, &fx.fluid);
+                    } else {
+                        push_flat_quad(
+                            &mut self.opaque_verts,
+                            x0,
+                            z0,
+                            -0.04,
+                            tile::WATER as u32,
+                            1,
+                            [1.0, 1.0, 1.0, 1.0],
+                        );
+                    }
+                } else if base_tile == tile::FIRE {
+                    push_recessed_basin(&mut self.opaque_verts, x0, z0, tile::FIRE, 2, is_2d);
+                } else if dyn_h > 0.02 && !top_is_overlay {
+                    let h = if is_2d { 0.14 * dyn_h } else { 0.96 * dyn_h };
+                    let side_layer = match base_tile {
+                        tile::WALL | tile::HIDDEN_WALL => LAYER_WALL_SIDE,
+                        _ => base_tile,
+                    };
+                    push_bevel_box(
+                        &mut self.opaque_verts,
+                        x0,
+                        0.0,
+                        z0,
+                        1.0,
+                        h,
+                        1.0,
+                        base_tile as u32,
+                        side_layer as u32,
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+                } else {
+                    let floor_layer = match base_tile {
+                        tile::INVISIBLE_WALL | tile::POPUP_WALL => tile::FLOOR,
+                        _ => base_tile,
+                    };
+                    let flag = match base_tile {
+                        tile::FORCE_N => 3,
+                        tile::FORCE_S => 4,
+                        tile::FORCE_E => 5,
+                        tile::FORCE_W => 6,
+                        _ => 0,
+                    };
+                    let y_elev = match base_tile {
+                        tile::DIRT => 0.14,
+                        tile::GRAVEL => 0.04,
+                        _ => 0.0,
+                    };
+                    if y_elev > 0.01 && !is_2d {
+                        push_bevel_box(
+                            &mut self.opaque_verts,
+                            x0,
+                            0.0,
+                            z0,
+                            1.0,
+                            y_elev,
+                            1.0,
+                            floor_layer as u32,
+                            floor_layer as u32,
+                            [1.0, 1.0, 1.0, 1.0],
+                        );
+                    } else {
+                        push_flat_quad(
+                            &mut self.opaque_verts,
+                            x0,
+                            z0,
+                            0.0,
+                            floor_layer as u32,
+                            flag,
+                            [1.0, 1.0, 1.0, 1.0],
+                        );
+                    }
+
+                    // 3D Raised Ice Corner Bumpers
+                    if !is_2d
+                        && matches!(
+                            base_tile,
+                            tile::ICE_WALL_NW
+                                | tile::ICE_WALL_NE
+                                | tile::ICE_WALL_SE
+                                | tile::ICE_WALL_SW
+                        )
+                    {
+                        push_ice_corner_bumper(&mut self.opaque_verts, x0, z0, base_tile);
+                    }
+
+                    // 3D Translucent Energy Panels
+                    if !is_2d && is_panel_tile(base_tile) {
+                        push_panel_shields(&mut self.decal_verts, x0, z0, base_tile);
+                    }
+                }
+
+                // If CloneMachine is in Lower under a template Block or Monster, render the pedestal!
+                if top_is_overlay && l == tile::CLONE_MACHINE {
+                    push_bevel_box(
+                        &mut self.opaque_verts,
+                        x0,
+                        0.0,
+                        z0,
+                        1.0,
+                        if is_2d { 0.08 } else { 0.28 },
+                        1.0,
+                        tile::CLONE_MACHINE as u32,
+                        tile::CLONE_MACHINE as u32,
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+                }
+
+                // 2. Render Movable Blocks (with smooth slide interpolation!)
+                if u == tile::BLOCK || (tile::BLOCK_N..=tile::BLOCK_E).contains(&u) {
+                    let (bx, bz) = if let Some(anim) = fx
+                        .block_anims
+                        .iter()
+                        .find(|b| b.dest_x == tx as i32 && b.dest_y == ty as i32)
+                    {
+                        let (px, pz, _) = anim.mv.current_pos();
+                        (px - 0.5, pz - 0.5)
+                    } else {
+                        (x0, z0)
+                    };
+                    let base_y = if l == tile::CLONE_MACHINE && !is_2d {
+                        0.28
+                    } else {
+                        0.0
+                    };
+                    let bh = if is_2d { 0.12 } else { 0.84 };
+                    push_bevel_box(
+                        &mut self.opaque_verts,
+                        bx + 0.06,
+                        base_y,
+                        bz + 0.06,
+                        0.88,
+                        bh,
+                        0.88,
+                        u as u32,
+                        u as u32,
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+                }
+
+                // 3. Render Collectible Items, Bomb, Thief, or Death Poses
+                if is_key(u)
+                    || is_boot(u)
+                    || matches!(u, tile::IC_CHIP | tile::BOMB | tile::THIEF)
+                {
+                    let bob = if is_2d {
+                        0.0
+                    } else {
+                        ((fx.time * 3.4 + (tx * 7 + ty * 13) as f32).sin() * 0.06) + 0.06
+                    };
+                    let spin = if !is_2d && (is_key(u) || u == tile::IC_CHIP) {
+                        (fx.time * 2.2 + tx as f32).sin() * 0.25
+                    } else {
+                        0.0
+                    };
+                    self.push_hd_sprite(
+                        Vec3::new(x0 + 0.5, bob, z0 + 0.5),
+                        0.82,
+                        0.82,
+                        u as u32,
+                        spin,
+                        cam_eye,
+                        true,
+                    );
+                } else if matches!(
+                    u,
+                    tile::CHIP_SPLASH | tile::CHIP_BURNED | tile::CHIP_BOMBED | tile::CHIP_EXIT
+                ) {
+                    self.push_hd_sprite(
+                        Vec3::new(x0 + 0.5, 0.04, z0 + 0.5),
+                        0.96,
+                        0.96,
+                        u as u32,
+                        0.0,
+                        cam_eye,
+                        false,
+                    );
+                }
+            }
+        }
+
+        // 4. Render Active Monsters with smooth tick interpolation & species animations!
+        for m in &game.monsters {
+            let (mx, mz, mhop) = if let Some((_, mv)) =
+                fx.monster_moves.iter().find(|(id, _)| *id == m.id)
+            {
+                mv.current_pos()
+            } else {
+                (m.x as f32 + 0.5, m.y as f32 + 0.5, 0.0)
+            };
+            if (mx - focus.x).abs() > cull_rad + 1.0 || (mz - focus.z).abs() > cull_rad + 1.0 {
+                continue;
+            }
+            let kind = monster_kind(m.tile);
+            let (y_off, sx, sy) = match kind {
+                Some(MonsterKind::Ball) => (mhop * 0.28, 0.90 - mhop * 0.08, 0.90 + mhop * 0.12),
+                Some(MonsterKind::Blob) => {
+                    let pulse = (fx.time * 5.5 + m.id as f32).sin() * 0.10;
+                    (0.02, 0.94 + pulse, 0.88 - pulse)
+                }
+                Some(MonsterKind::Glider) => {
+                    let hover = (fx.time * 4.2 + m.id as f32).sin() * 0.07 + 0.14;
+                    (hover, 0.95, 0.95)
+                }
+                Some(MonsterKind::Teeth) => (mhop * 0.22, 0.94, 0.94 + mhop * 0.08),
+                Some(MonsterKind::Fireball) => (0.10, 0.92, 0.96),
+                _ => (mhop * 0.08, 0.92, 0.92),
+            };
+            let base_y = if game.lower[(m.y as usize) * BOARD_SIZE + (m.x as usize)]
+                == tile::CLONE_MACHINE
+                && !is_2d
+            {
+                0.28
+            } else {
+                0.0
+            };
+            self.push_hd_sprite(
+                Vec3::new(mx, base_y + y_off, mz),
+                sx,
+                sy,
+                m.tile as u32,
+                0.0,
+                cam_eye,
+                true,
+            );
+        }
+
+        // 5. Render Chip Hero Sprite (hidden only in 1st-Person eye camera, and when replaced by Splash/Burned/Exit tile)
+        let chip_cell_tile = game.upper[(game.chip_y as usize) * BOARD_SIZE + (game.chip_x as usize)];
+        if self.settings.camera_mode != CameraMode::FirstPerson3D && is_chip(chip_cell_tile) {
+            let (cx, cz, chop) = fx.chip_move.current_pos();
+            let swim = is_swimming_chip(chip_cell_tile);
+            let y_base = if swim && !is_2d {
+                fx.fluid.sample_height(cx, cz) - 0.12
+            } else {
+                chop * 0.16
+            };
+            let pos = Vec3::new(cx, y_base, cz) + fx.bump_offset;
+            self.push_hd_sprite(
+                pos,
+                0.95 - chop * 0.05,
+                0.98 + chop * 0.06,
+                chip_cell_tile as u32,
+                0.0,
+                cam_eye,
+                !swim,
+            );
+        }
+
+        // 6. Render 3D Tumbling Rigid-Body Debris Shards
+        for d in &fx.debris {
+            let fade = (1.0 - (d.age / d.life).powi(3)).clamp(0.0, 1.0);
+            push_oriented_shard(
+                &mut self.opaque_verts,
+                d.pos,
+                d.scale * fade.max(0.25),
+                Quat::from_axis_angle(d.rot_axis, d.angle),
+                [d.color[0], d.color[1], d.color[2], 1.0],
+            );
+        }
+
+        // 7. Render Persistent Projected Surface Decals
+        if self.settings.decals_enabled {
+            for dec in &fx.decals {
+                if (dec.x - focus.x).abs() > cull_rad || (dec.z - focus.z).abs() > cull_rad {
+                    continue;
+                }
+                push_decal_quad(
+                    &mut self.decal_verts,
+                    dec.x,
+                    dec.z,
+                    dec.radius,
+                    dec.rotation,
+                    dec.layer as u32,
+                    dec.alpha,
+                );
+            }
+        }
+
+        // 8. Build GPU Particle Instances (sorted into Fire-Lit Smoke/Dust vs Premultiplied Flames/Sparks/Drops)
+        if self.settings.particles_enabled {
+            for p in &fx.particles {
+                let ratio = (p.age / p.life).clamp(0.0, 1.0);
+                let size = p.size_start + (p.size_end - p.size_start) * ratio;
+                let inst = ParticleGpuInstance {
+                    center: p.pos.to_array(),
+                    size,
+                    color: p.color,
+                    life_ratio: ratio,
+                    kind: p.kind as u32,
+                    seed: p.seed,
+                };
+                match p.kind {
+                    ParticleKind::Smoke | ParticleKind::Dust => self.smoke_insts.push(inst),
+                    _ => self.glow_insts.push(inst),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_hd_sprite(
+        &mut self,
+        foot_pos: Vec3,
+        width: f32,
+        height: f32,
+        layer: u32,
+        yaw_spin: f32,
+        cam_eye: Vec3,
+        cast_shadow: bool,
+    ) {
+        if self.settings.camera_mode == CameraMode::TopDown2D {
+            push_flat_quad(
+                &mut self.sprite_verts,
+                foot_pos.x - width * 0.5,
+                foot_pos.z - height * 0.5,
+                0.04,
+                layer,
+                0,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+            return;
+        }
+
+        if cast_shadow {
+            push_decal_quad(
+                &mut self.decal_verts,
+                foot_pos.x,
+                foot_pos.z,
+                width * 0.38,
+                0.0,
+                0,
+                0.42,
+            );
+            // Tag last 6 vertices as soft procedural shadow disc (flag = 8)
+            let len = self.decal_verts.len();
+            for v in &mut self.decal_verts[len - 6..len] {
+                v.flags = 8;
+            }
+        }
+
+        // Cylindrical Y-billboard facing camera horizontally + subtle diorama backward tilt
+        let to_cam = Vec2::new(cam_eye.x - foot_pos.x, cam_eye.z - foot_pos.z);
+        let base_yaw = if to_cam.length_squared() > 1e-4 {
+            to_cam.x.atan2(to_cam.y)
+        } else {
+            0.0
+        } + yaw_spin;
+
+        let right = Vec3::new(base_yaw.cos(), 0.0, -base_yaw.sin());
+        let forward = Vec3::new(base_yaw.sin(), 0.0, base_yaw.cos());
+        let tilt = if self.settings.camera_mode == CameraMode::Diorama {
+            0.22
+        } else {
+            0.05
+        };
+        let up = (Vec3::Y - forward * tilt).normalize();
+        let normal = right.cross(up).normalize();
+
+        let hw = width * 0.5;
+        let p_bl = foot_pos - right * hw;
+        let p_br = foot_pos + right * hw;
+        let p_tr = p_br + up * height;
+        let p_tl = p_bl + up * height;
+
+        let col = [1.0, 1.0, 1.0, 1.0];
+        let n = normal.to_array();
+        self.sprite_verts.extend_from_slice(&[
+            WorldVertex {
+                pos: p_bl.to_array(),
+                normal: n,
+                uv: [0.0, 1.0],
+                color: col,
+                layer,
+                flags: 0,
+            },
+            WorldVertex {
+                pos: p_br.to_array(),
+                normal: n,
+                uv: [1.0, 1.0],
+                color: col,
+                layer,
+                flags: 0,
+            },
+            WorldVertex {
+                pos: p_tr.to_array(),
+                normal: n,
+                uv: [1.0, 0.0],
+                color: col,
+                layer,
+                flags: 0,
+            },
+            WorldVertex {
+                pos: p_bl.to_array(),
+                normal: n,
+                uv: [0.0, 1.0],
+                color: col,
+                layer,
+                flags: 0,
+            },
+            WorldVertex {
+                pos: p_tr.to_array(),
+                normal: n,
+                uv: [1.0, 0.0],
+                color: col,
+                layer,
+                flags: 0,
+            },
+            WorldVertex {
+                pos: p_tl.to_array(),
+                normal: n,
+                uv: [0.0, 0.0],
+                color: col,
+                layer,
+                flags: 0,
+            },
+        ]);
+    }
+}
+
+fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("chips3d-depth"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        texture_binding_view_dimension: None,
+        view_formats: &[],
+    });
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn is_recessed_water(t: u8) -> bool {
+    t == tile::WATER
+}
+
+fn is_panel_tile(t: u8) -> bool {
+    (tile::PANEL_N..=tile::PANEL_E).contains(&t) || t == tile::PANEL_SE
+}
+
+fn push_flat_quad(
+    verts: &mut Vec<WorldVertex>,
+    x0: f32,
+    z0: f32,
+    y: f32,
+    layer: u32,
+    flags: u32,
+    color: [f32; 4],
+) {
+    let x1 = x0 + 1.0;
+    let z1 = z0 + 1.0;
+    let n = [0.0, 1.0, 0.0];
+    verts.extend_from_slice(&[
+        WorldVertex {
+            pos: [x0, y, z1],
+            normal: n,
+            uv: [0.0, 1.0],
+            color,
+            layer,
+            flags,
+        },
+        WorldVertex {
+            pos: [x1, y, z1],
+            normal: n,
+            uv: [1.0, 1.0],
+            color,
+            layer,
+            flags,
+        },
+        WorldVertex {
+            pos: [x1, y, z0],
+            normal: n,
+            uv: [1.0, 0.0],
+            color,
+            layer,
+            flags,
+        },
+        WorldVertex {
+            pos: [x0, y, z1],
+            normal: n,
+            uv: [0.0, 1.0],
+            color,
+            layer,
+            flags,
+        },
+        WorldVertex {
+            pos: [x1, y, z0],
+            normal: n,
+            uv: [1.0, 0.0],
+            color,
+            layer,
+            flags,
+        },
+        WorldVertex {
+            pos: [x0, y, z0],
+            normal: n,
+            uv: [0.0, 0.0],
+            color,
+            layer,
+            flags,
+        },
+    ]);
+}
+
+fn push_decal_quad(
+    verts: &mut Vec<WorldVertex>,
+    cx: f32,
+    cz: f32,
+    rad: f32,
+    rot: f32,
+    layer: u32,
+    alpha: f32,
+) {
+    let c = rot.cos() * rad;
+    let s = rot.sin() * rad;
+    let p0 = [cx - c + s, 0.014, cz - s - c];
+    let p1 = [cx + c + s, 0.014, cz + s - c];
+    let p2 = [cx + c - s, 0.014, cz + s + c];
+    let p3 = [cx - c - s, 0.014, cz - s + c];
+    let n = [0.0, 1.0, 0.0];
+    let col = [1.0, 1.0, 1.0, alpha];
+    verts.extend_from_slice(&[
+        WorldVertex {
+            pos: p3,
+            normal: n,
+            uv: [0.0, 1.0],
+            color: col,
+            layer,
+            flags: 0,
+        },
+        WorldVertex {
+            pos: p2,
+            normal: n,
+            uv: [1.0, 1.0],
+            color: col,
+            layer,
+            flags: 0,
+        },
+        WorldVertex {
+            pos: p1,
+            normal: n,
+            uv: [1.0, 0.0],
+            color: col,
+            layer,
+            flags: 0,
+        },
+        WorldVertex {
+            pos: p3,
+            normal: n,
+            uv: [0.0, 1.0],
+            color: col,
+            layer,
+            flags: 0,
+        },
+        WorldVertex {
+            pos: p1,
+            normal: n,
+            uv: [1.0, 0.0],
+            color: col,
+            layer,
+            flags: 0,
+        },
+        WorldVertex {
+            pos: p0,
+            normal: n,
+            uv: [0.0, 0.0],
+            color: col,
+            layer,
+            flags: 0,
+        },
+    ]);
+}
+
+fn push_recessed_basin(
+    verts: &mut Vec<WorldVertex>,
+    x0: f32,
+    z0: f32,
+    bottom_tile: u8,
+    bottom_flag: u32,
+    is_2d: bool,
+) {
+    if is_2d {
+        push_flat_quad(
+            verts,
+            x0,
+            z0,
+            0.0,
+            bottom_tile as u32,
+            bottom_flag,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        return;
+    }
+    let depth = -0.36f32;
+    let tint = if bottom_tile == tile::WATER {
+        [0.45, 0.65, 0.85, 0.75]
+    } else {
+        [1.0, 1.0, 1.0, 1.0]
+    };
+    push_flat_quad(
+        verts,
+        x0,
+        z0,
+        depth,
+        bottom_tile as u32,
+        bottom_flag,
+        tint,
+    );
+
+    let x1 = x0 + 1.0;
+    let z1 = z0 + 1.0;
+    let side = LAYER_BASIN_SIDE as u32;
+    let c_top = [0.85, 0.88, 0.94, 0.9];
+    let c_bot = [0.45, 0.48, 0.54, 0.5];
+    // 4 inward-facing basin walls
+    push_quad_4(
+        verts,
+        [x0, depth, z0],
+        [x1, depth, z0],
+        [x1, 0.0, z0],
+        [x0, 0.0, z0],
+        [0.0, 0.0, 1.0],
+        c_bot,
+        c_top,
+        side,
+        0,
+    );
+    push_quad_4(
+        verts,
+        [x1, depth, z1],
+        [x0, depth, z1],
+        [x0, 0.0, z1],
+        [x1, 0.0, z1],
+        [0.0, 0.0, -1.0],
+        c_bot,
+        c_top,
+        side,
+        0,
+    );
+    push_quad_4(
+        verts,
+        [x0, depth, z1],
+        [x0, depth, z0],
+        [x0, 0.0, z0],
+        [x0, 0.0, z1],
+        [1.0, 0.0, 0.0],
+        c_bot,
+        c_top,
+        side,
+        0,
+    );
+    push_quad_4(
+        verts,
+        [x1, depth, z0],
+        [x1, depth, z1],
+        [x1, 0.0, z1],
+        [x1, 0.0, z0],
+        [-1.0, 0.0, 0.0],
+        c_bot,
+        c_top,
+        side,
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_quad_4(
+    verts: &mut Vec<WorldVertex>,
+    bl: [f32; 3],
+    br: [f32; 3],
+    tr: [f32; 3],
+    tl: [f32; 3],
+    normal: [f32; 3],
+    col_bot: [f32; 4],
+    col_top: [f32; 4],
+    layer: u32,
+    flags: u32,
+) {
+    verts.extend_from_slice(&[
+        WorldVertex {
+            pos: bl,
+            normal,
+            uv: [0.0, 1.0],
+            color: col_bot,
+            layer,
+            flags,
+        },
+        WorldVertex {
+            pos: br,
+            normal,
+            uv: [1.0, 1.0],
+            color: col_bot,
+            layer,
+            flags,
+        },
+        WorldVertex {
+            pos: tr,
+            normal,
+            uv: [1.0, 0.0],
+            color: col_top,
+            layer,
+            flags,
+        },
+        WorldVertex {
+            pos: bl,
+            normal,
+            uv: [0.0, 1.0],
+            color: col_bot,
+            layer,
+            flags,
+        },
+        WorldVertex {
+            pos: tr,
+            normal,
+            uv: [1.0, 0.0],
+            color: col_top,
+            layer,
+            flags,
+        },
+        WorldVertex {
+            pos: tl,
+            normal,
+            uv: [0.0, 0.0],
+            color: col_top,
+            layer,
+            flags,
+        },
+    ]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_bevel_box(
+    verts: &mut Vec<WorldVertex>,
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+    h: f32,
+    d: f32,
+    top_layer: u32,
+    side_layer: u32,
+    color: [f32; 4],
+) {
+    let x1 = x + w;
+    let y1 = y + h;
+    let z1 = z + d;
+    let col_bot = [color[0], color[1], color[2], 0.58]; // Base contact AO!
+    // Top face
+    push_quad_4(
+        verts,
+        [x, y1, z1],
+        [x1, y1, z1],
+        [x1, y1, z],
+        [x, y1, z],
+        [0.0, 1.0, 0.0],
+        color,
+        color,
+        top_layer,
+        0,
+    );
+    // South (+Z)
+    push_quad_4(
+        verts,
+        [x, y, z1],
+        [x1, y, z1],
+        [x1, y1, z1],
+        [x, y1, z1],
+        [0.0, 0.0, 1.0],
+        col_bot,
+        color,
+        side_layer,
+        0,
+    );
+    // North (-Z)
+    push_quad_4(
+        verts,
+        [x1, y, z],
+        [x, y, z],
+        [x, y1, z],
+        [x1, y1, z],
+        [0.0, 0.0, -1.0],
+        col_bot,
+        color,
+        side_layer,
+        0,
+    );
+    // East (+X)
+    push_quad_4(
+        verts,
+        [x1, y, z1],
+        [x1, y, z],
+        [x1, y1, z],
+        [x1, y1, z1],
+        [1.0, 0.0, 0.0],
+        col_bot,
+        color,
+        side_layer,
+        0,
+    );
+    // West (-X)
+    push_quad_4(
+        verts,
+        [x, y, z],
+        [x, y, z1],
+        [x, y1, z1],
+        [x, y1, z],
+        [-1.0, 0.0, 0.0],
+        col_bot,
+        color,
+        side_layer,
+        0,
+    );
+}
+
+fn push_ice_corner_bumper(verts: &mut Vec<WorldVertex>, x0: f32, z0: f32, t: u8) {
+    let h = 0.56f32;
+    let col = [0.85, 0.95, 1.0, 1.0];
+    if matches!(t, tile::ICE_WALL_NW | tile::ICE_WALL_NE) {
+        push_bevel_box(verts, x0, 0.0, z0, 1.0, h, 0.14, tile::ICE as u32, tile::ICE as u32, col);
+    }
+    if matches!(t, tile::ICE_WALL_SW | tile::ICE_WALL_SE) {
+        push_bevel_box(
+            verts,
+            x0,
+            0.0,
+            z0 + 0.86,
+            1.0,
+            h,
+            0.14,
+            tile::ICE as u32,
+            tile::ICE as u32,
+            col,
+        );
+    }
+    if matches!(t, tile::ICE_WALL_NW | tile::ICE_WALL_SW) {
+        push_bevel_box(verts, x0, 0.0, z0, 0.14, h, 1.0, tile::ICE as u32, tile::ICE as u32, col);
+    }
+    if matches!(t, tile::ICE_WALL_NE | tile::ICE_WALL_SE) {
+        push_bevel_box(
+            verts,
+            x0 + 0.86,
+            0.0,
+            z0,
+            0.14,
+            h,
+            1.0,
+            tile::ICE as u32,
+            tile::ICE as u32,
+            col,
+        );
+    }
+}
+
+fn push_panel_shields(verts: &mut Vec<WorldVertex>, x0: f32, z0: f32, t: u8) {
+    let h = 0.78f32;
+    let c = [1.0, 1.0, 1.0, 1.0];
+    if t == tile::PANEL_N {
+        push_quad_4(
+            verts,
+            [x0, 0.0, z0 + 0.04],
+            [x0 + 1.0, 0.0, z0 + 0.04],
+            [x0 + 1.0, h, z0 + 0.04],
+            [x0, h, z0 + 0.04],
+            [0.0, 0.0, 1.0],
+            c,
+            c,
+            0,
+            9,
+        );
+    }
+    if matches!(t, tile::PANEL_S | tile::PANEL_SE) {
+        push_quad_4(
+            verts,
+            [x0, 0.0, z0 + 0.96],
+            [x0 + 1.0, 0.0, z0 + 0.96],
+            [x0 + 1.0, h, z0 + 0.96],
+            [x0, h, z0 + 0.96],
+            [0.0, 0.0, 1.0],
+            c,
+            c,
+            0,
+            9,
+        );
+    }
+    if t == tile::PANEL_W {
+        push_quad_4(
+            verts,
+            [x0 + 0.04, 0.0, z0],
+            [x0 + 0.04, 0.0, z0 + 1.0],
+            [x0 + 0.04, h, z0 + 1.0],
+            [x0 + 0.04, h, z0],
+            [1.0, 0.0, 0.0],
+            c,
+            c,
+            0,
+            9,
+        );
+    }
+    if matches!(t, tile::PANEL_E | tile::PANEL_SE) {
+        push_quad_4(
+            verts,
+            [x0 + 0.96, 0.0, z0],
+            [x0 + 0.96, 0.0, z0 + 1.0],
+            [x0 + 0.96, h, z0 + 1.0],
+            [x0 + 0.96, h, z0],
+            [1.0, 0.0, 0.0],
+            c,
+            c,
+            0,
+            9,
+        );
+    }
+}
+
+fn push_animated_water_patch(
+    verts: &mut Vec<WorldVertex>,
+    tx: usize,
+    ty: usize,
+    fluid: &crate::physics_fx::FluidField,
+) {
+    let sub = FLUID_SUB;
+    let step = 1.0 / sub as f32;
+    let base_y = -0.11f32;
+    let layer = tile::WATER as u32;
+
+    let sample_vert = |wx: f32, wz: f32| -> ([f32; 3], [f32; 3], f32) {
+        let h = fluid.sample_height(wx, wz);
+        let hx = fluid.sample_height(wx + 0.22, wz) - fluid.sample_height(wx - 0.22, wz);
+        let hz = fluid.sample_height(wx, wz + 0.22) - fluid.sample_height(wx, wz - 0.22);
+        let n = Vec3::new(-hx * 1.9, 1.0, -hz * 1.9).normalize();
+        let foam = (h.abs() * 3.4).clamp(0.0, 1.0);
+        ([wx, base_y + h * 0.45, wz], n.to_array(), foam)
+    };
+
+    for sy in 0..sub {
+        for sx in 0..sub {
+            let wx0 = tx as f32 + sx as f32 * step;
+            let wz0 = ty as f32 + sy as f32 * step;
+            let wx1 = wx0 + step;
+            let wz1 = wz0 + step;
+
+            let (p00, n00, f00) = sample_vert(wx0, wz0);
+            let (p10, n10, f10) = sample_vert(wx1, wz0);
+            let (p01, n01, f01) = sample_vert(wx0, wz1);
+            let (p11, n11, f11) = sample_vert(wx1, wz1);
+
+            let v00 = WorldVertex {
+                pos: p00,
+                normal: n00,
+                uv: [sx as f32 * step, sy as f32 * step],
+                color: [1.0, 1.0, 1.0, f00],
+                layer,
+                flags: 1,
+            };
+            let v10 = WorldVertex {
+                pos: p10,
+                normal: n10,
+                uv: [(sx + 1) as f32 * step, sy as f32 * step],
+                color: [1.0, 1.0, 1.0, f10],
+                layer,
+                flags: 1,
+            };
+            let v01 = WorldVertex {
+                pos: p01,
+                normal: n01,
+                uv: [sx as f32 * step, (sy + 1) as f32 * step],
+                color: [1.0, 1.0, 1.0, f01],
+                layer,
+                flags: 1,
+            };
+            let v11 = WorldVertex {
+                pos: p11,
+                normal: n11,
+                uv: [(sx + 1) as f32 * step, (sy + 1) as f32 * step],
+                color: [1.0, 1.0, 1.0, f11],
+                layer,
+                flags: 1,
+            };
+
+            verts.extend_from_slice(&[v01, v11, v10, v01, v10, v00]);
+        }
+    }
+}
+
+fn push_oriented_shard(
+    verts: &mut Vec<WorldVertex>,
+    center: Vec3,
+    half_extents: Vec3,
+    rot: Quat,
+    color: [f32; 4],
+) {
+    let m = Mat3::from_quat(rot);
+    let corners = |sx: f32, sy: f32, sz: f32| -> [f32; 3] {
+        (center + m * (half_extents * Vec3::new(sx, sy, sz))).to_array()
+    };
+    let faces: [([f32; 3], [(f32, f32, f32); 4]); 6] = [
+        (
+            (m * Vec3::Y).to_array(),
+            [(-1.0, 1.0, 1.0), (1.0, 1.0, 1.0), (1.0, 1.0, -1.0), (-1.0, 1.0, -1.0)],
+        ),
+        (
+            (m * Vec3::NEG_Y).to_array(),
+            [(-1.0, -1.0, -1.0), (1.0, -1.0, -1.0), (1.0, -1.0, 1.0), (-1.0, -1.0, 1.0)],
+        ),
+        (
+            (m * Vec3::Z).to_array(),
+            [(-1.0, -1.0, 1.0), (1.0, -1.0, 1.0), (1.0, 1.0, 1.0), (-1.0, 1.0, 1.0)],
+        ),
+        (
+            (m * Vec3::NEG_Z).to_array(),
+            [(1.0, -1.0, -1.0), (-1.0, -1.0, -1.0), (-1.0, 1.0, -1.0), (1.0, 1.0, -1.0)],
+        ),
+        (
+            (m * Vec3::X).to_array(),
+            [(1.0, -1.0, 1.0), (1.0, -1.0, -1.0), (1.0, 1.0, -1.0), (1.0, 1.0, 1.0)],
+        ),
+        (
+            (m * Vec3::NEG_X).to_array(),
+            [(-1.0, -1.0, -1.0), (-1.0, -1.0, 1.0), (-1.0, 1.0, 1.0), (-1.0, 1.0, -1.0)],
+        ),
+    ];
+    for (n, c) in faces {
+        push_quad_4(
+            verts,
+            corners(c[0].0, c[0].1, c[0].2),
+            corners(c[1].0, c[1].1, c[1].2),
+            corners(c[2].0, c[2].1, c[2].2),
+            corners(c[3].0, c[3].1, c[3].2),
+            n,
+            color,
+            color,
+            0,
+            7,
+        );
+    }
+}
+
+fn gather_dynamic_lights(
+    game: &MsccGame,
+    fx: &PhysicsFxWorld,
+    chip_pos: Vec3,
+    mode: CameraMode,
+) -> ([[f32; 4]; MAX_LIGHTS], [[f32; 4]; MAX_LIGHTS], usize) {
+    let mut pos_rad = [[0.0f32; 4]; MAX_LIGHTS];
+    let mut col_int = [[0.0f32; 4]; MAX_LIGHTS];
+    let mut candidates: Vec<(f32, [f32; 4], [f32; 4])> = Vec::with_capacity(64);
+
+    // 1. Chip's Visor / Adventure Lantern (stronger in 3D Chase & First-Person Dungeon modes!)
+    let lantern_int = match mode {
+        CameraMode::FirstPerson3D => 1.35,
+        CameraMode::Chase3D => 0.95,
+        _ => 0.45,
+    };
+    candidates.push((
+        0.0,
+        [chip_pos.x, 0.85, chip_pos.z, 5.2],
+        [0.72, 0.90, 1.0, lantern_int],
+    ));
+
+    // 2. Transient explosion / chip-collect flash light
+    if let Some((fpos, fcol, fint)) = fx.flash_light {
+        candidates.push((
+            0.0,
+            [fpos.x, fpos.y, fpos.z, 7.5],
+            [fcol[0], fcol[1], fcol[2], fint * 2.6],
+        ));
+    }
+
+    // 3. Gather nearby Fire tiles, Fireballs, Exits, Teleporters, and IC Chips sorted by distance to Chip
+    for y in 0..BOARD_SIZE {
+        for x in 0..BOARD_SIZE {
+            let idx = y * BOARD_SIZE + x;
+            let u = game.upper[idx];
+            let l = game.lower[idx];
+            let wx = x as f32 + 0.5;
+            let wz = y as f32 + 0.5;
+            let dist2 = (wx - chip_pos.x).powi(2) + (wz - chip_pos.z).powi(2);
+            if dist2 > 260.0 {
+                continue;
+            }
+            let flicker =
+                0.86 + 0.14 * (fx.time * 11.0 + (x * 5 + y * 9) as f32).sin();
+
+            if u == tile::FIRE || l == tile::FIRE || (tile::FIREBALL_N..=tile::FIREBALL_E).contains(&u)
+            {
+                candidates.push((
+                    dist2,
+                    [wx, 0.65, wz, 4.4],
+                    [1.0, 0.46, 0.10, 1.35 * flicker],
+                ));
+            } else if u == tile::EXIT || l == tile::EXIT || u == tile::TELEPORT || l == tile::TELEPORT {
+                candidates.push((
+                    dist2,
+                    [wx, 0.55, wz, 3.6],
+                    [0.24, 0.86, 1.0, 0.95],
+                ));
+            } else if u == tile::IC_CHIP {
+                candidates.push((
+                    dist2 + 12.0,
+                    [wx, 0.45, wz, 2.2],
+                    [0.20, 1.0, 0.72, 0.55],
+                ));
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let count = candidates.len().min(MAX_LIGHTS);
+    for i in 0..count {
+        pos_rad[i] = candidates[i].1;
+        col_int[i] = candidates[i].2;
+    }
+    (pos_rad, col_int, count)
+}
+
+fn mat4_look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+    let f = (center - eye).normalize_or_zero();
+    let s = f.cross(up).normalize_or_zero();
+    let u = s.cross(f);
+    Mat4::from_cols(
+        Vec4::new(s.x, u.x, -f.x, 0.0),
+        Vec4::new(s.y, u.y, -f.y, 0.0),
+        Vec4::new(s.z, u.z, -f.z, 0.0),
+        Vec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
+    )
+}
+
+fn mat4_perspective_wgpu_rh(fov_y_radians: f32, aspect: f32, z_near: f32, z_far: f32) -> Mat4 {
+    let inv_tan = 1.0 / (0.5 * fov_y_radians).tan();
+    let r = z_far / (z_near - z_far);
+    Mat4::from_cols(
+        Vec4::new(inv_tan / aspect, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, inv_tan, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, r, -1.0),
+        Vec4::new(0.0, 0.0, r * z_near, 0.0),
+    )
+}
+
+#[allow(dead_code)]
+fn _dir_unused(d: Dir) -> Dir {
+    d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wgsl_shader_compiles_with_naga() {
+        let instance = wgpu::Instance::default();
+        let adapter = std::pin::pin!(instance.request_adapter(&wgpu::RequestAdapterOptions::default()));
+        // Poll blocking using simple spin waker on Metal
+        fn block_on<F: std::future::Future>(mut fut: std::pin::Pin<&mut F>) -> F::Output {
+            let waker = std::task::Waker::noop();
+            let mut ctx = std::task::Context::from_waker(waker);
+            loop {
+                if let std::task::Poll::Ready(val) = fut.as_mut().poll(&mut ctx) {
+                    return val;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        let Ok(adapter) = block_on(adapter) else {
+            return;
+        };
+        let dev_fut = std::pin::pin!(adapter.request_device(&wgpu::DeviceDescriptor::default()));
+        let (device, _queue) = block_on(dev_fut).expect("Metal device request");
+
+        // Validates full Naga WGSL parsing, typechecking, and WebGPU uniformity rules!
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test-wgsl-validation"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
+        });
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("test-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("test-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+
+        for fs in ["fs_world", "fs_sprite_cutout", "fs_alpha_decal"] {
+            let _ = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_world"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(WorldVertex::layout())],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Bgra8Unorm,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        }
+
+        for fs in ["fs_particle_smoke", "fs_particle_glow"] {
+            let _ = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_particle"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(ParticleGpuInstance::layout())],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Bgra8Unorm,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        }
+    }
+}
