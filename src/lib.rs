@@ -15,25 +15,198 @@ pub mod win95_res;
 use crate::dat_parser::{LevelSet, PackRuleset};
 #[cfg(target_arch = "wasm32")]
 use crate::levels::build_showcase_levelset;
-#[cfg(target_arch = "wasm32")]
 use crate::mscc::{MsccGame, Ruleset};
 #[cfg(target_arch = "wasm32")]
 use crate::physics_fx::PhysicsFxWorld;
 #[cfg(target_arch = "wasm32")]
 use crate::renderer::{CameraMode, EditionMode, WgpuRenderer};
+use crate::tiles::{Autopsy, Dir};
+use crate::tws::{TwsMoveAction, TwsRecorder, TwsReplayPlayer, TwsSet};
 #[cfg(target_arch = "wasm32")]
-use crate::tiles::Autopsy;
-use crate::tiles::Dir;
-#[cfg(target_arch = "wasm32")]
-use crate::tws::{
-    TwsMoveAction, TwsRecorder, TwsReplayPlayer, TwsSet, verify_solution_headless,
-};
+use crate::tws::verify_solution_headless;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
 /// Exact `110 ms` tick interval from `CHIPS.EXE/seg2.asm:2468` (`SetTimer(..., 110, ...)`).
 pub const MSCC_TICK_SECONDS: f32 = 0.110;
+
+/// Delayed Auto-Shift (`240 ms`) + minimum 4-subtick guard so a single tap on keyboard,
+/// touch D-pad, or Bluetooth controller never bounces into a 2nd square, while holding
+/// engages full-speed movement cleanly.
+pub const INITIAL_HOLD_DELAY_SECONDS: f32 = 0.240;
+pub const INITIAL_HOLD_GUARD_SUBTICKS: u8 = 4;
+
+/// Deterministic input & `20 Hz` subtick cadence controller shared by WASM runtime and native unit tests.
+#[derive(Debug, Default)]
+pub struct InputCadence {
+    pub tick_accum: f32,
+    pub hold_delay_sec: f32,
+    pub hold_guard_subticks: u8,
+    pub held_primary: Option<Dir>,
+    pub held_secondary: Option<Dir>,
+}
+
+impl InputCadence {
+    pub fn reset(&mut self) {
+        self.tick_accum = 0.0;
+        self.hold_delay_sec = 0.0;
+        self.hold_guard_subticks = 0;
+        self.held_primary = None;
+        self.held_secondary = None;
+    }
+
+    pub fn press_discrete(
+        &mut self,
+        game: &mut MsccGame,
+        recorder: &mut TwsRecorder,
+        tws_set: &mut TwsSet,
+        replay_active: bool,
+        dir: Dir,
+    ) {
+        if replay_active {
+            return;
+        }
+        if !game.has_started_moving {
+            self.tick_accum = 0.0;
+        }
+        self.hold_delay_sec = INITIAL_HOLD_DELAY_SECONDS;
+        self.hold_guard_subticks = INITIAL_HOLD_GUARD_SUBTICKS;
+        apply_recorded_move(game, recorder, tws_set, false, dir, self.held_secondary);
+    }
+
+    pub fn set_held_dirs(
+        &mut self,
+        game: &mut MsccGame,
+        replay_active: bool,
+        primary: Option<Dir>,
+        secondary: Option<Dir>,
+    ) {
+        if replay_active {
+            self.held_primary = None;
+            self.held_secondary = None;
+            self.hold_delay_sec = 0.0;
+            self.hold_guard_subticks = 0;
+            return;
+        }
+        self.held_primary = primary;
+        self.held_secondary = secondary;
+        if let Some(p) = primary {
+            game.level_placard_visible = false;
+            game.has_started_moving = true;
+            let _ = p;
+        } else {
+            self.hold_delay_sec = 0.0;
+            self.hold_guard_subticks = 0;
+        }
+    }
+
+    pub fn step_simulation(
+        &mut self,
+        dt: f32,
+        game: &mut MsccGame,
+        recorder: &mut TwsRecorder,
+        tws_set: &mut TwsSet,
+        mut replay_player: Option<&mut TwsReplayPlayer>,
+    ) -> f32 {
+        let subtick_sec = game.ruleset.subtick_seconds();
+        let replay_speed = replay_player
+            .as_deref()
+            .filter(|p| p.active)
+            .map(|p| p.speed_multiplier)
+            .unwrap_or(1.0);
+        let has_replay = replay_player.is_some();
+
+        if self.hold_delay_sec > 0.0 {
+            self.hold_delay_sec = (self.hold_delay_sec - dt).max(0.0);
+        }
+
+        if !game.paused && game.has_started_moving && game.autopsy == Autopsy::Alive {
+            self.tick_accum = (self.tick_accum + dt * replay_speed).min(0.45);
+            while self.tick_accum >= subtick_sec && game.autopsy == Autopsy::Alive {
+                self.tick_accum -= subtick_sec;
+                self.hold_guard_subticks = self.hold_guard_subticks.saturating_sub(1);
+                game.step_20hz_subtick();
+
+                if let Some(player) = replay_player.as_deref_mut() {
+                    if player.active && game.autopsy == Autopsy::Alive {
+                        player.dispatch_moves_for_current_tick(game);
+                    }
+                    if game.autopsy != Autopsy::Alive {
+                        player.active = false;
+                    }
+                } else if game.autopsy == Autopsy::Alive
+                    && self.hold_delay_sec <= 0.0
+                    && self.hold_guard_subticks == 0
+                    && let Some(hdir) = self.held_primary
+                    && !game.chip_has_moved
+                {
+                    let allow = if game.is_sliding {
+                        hdir.delta() != game.slide_dir
+                    } else {
+                        true
+                    };
+                    if allow {
+                        apply_recorded_move(
+                            game,
+                            recorder,
+                            tws_set,
+                            has_replay,
+                            hdir,
+                            self.held_secondary,
+                        );
+                    }
+                }
+
+                finalize_recording_if_complete(game, recorder, tws_set, has_replay);
+            }
+        }
+
+        replay_speed
+    }
+}
+
+fn apply_recorded_move(
+    game: &mut MsccGame,
+    recorder: &mut TwsRecorder,
+    tws_set: &mut TwsSet,
+    has_replay: bool,
+    primary: Dir,
+    secondary: Option<Dir>,
+) {
+    if game.paused || game.autopsy != Autopsy::Alive {
+        return;
+    }
+    if let Some(sec) = secondary
+        && game.ruleset == Ruleset::AmigaLynx
+        && sec != primary
+        && sec != primary.turn_around()
+    {
+        recorder.record(game.tws_tick, TwsMoveAction::Diagonal(primary, sec));
+        game.input_diagonal(primary, sec);
+    } else {
+        recorder.record(game.tws_tick, TwsMoveAction::Dir(primary));
+        game.input_direction(primary);
+    }
+    finalize_recording_if_complete(game, recorder, tws_set, has_replay);
+}
+
+fn finalize_recording_if_complete(
+    game: &MsccGame,
+    recorder: &mut TwsRecorder,
+    tws_set: &mut TwsSet,
+    has_replay: bool,
+) {
+    if !has_replay && !recorder.finalized && game.autopsy == Autopsy::LevelComplete {
+        let sol = recorder.finalize(game.tws_tick);
+        if tws_set.ruleset != game.ruleset && tws_set.solutions.is_empty() {
+            tws_set.ruleset = game.ruleset;
+        }
+        if tws_set.ruleset == game.ruleset {
+            tws_set.upsert_solution(sol);
+        }
+    }
+}
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -43,15 +216,13 @@ pub struct BitsBattleEngine {
     game: MsccGame,
     fx: PhysicsFxWorld,
     renderer: WgpuRenderer,
-    tick_accum: f32,
+    cadence: InputCadence,
     queued_sfx: Vec<u8>,
     win95_digits: Option<(u32, u32, Vec<u8>)>,
     win95_infownd: Option<(u32, u32, Vec<u8>)>,
     tws_set: TwsSet,
     recorder: TwsRecorder,
     replay_player: Option<TwsReplayPlayer>,
-    held_primary: Option<Dir>,
-    held_secondary: Option<Dir>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -97,15 +268,13 @@ impl BitsBattleEngine {
             game,
             fx,
             renderer,
-            tick_accum: 0.0,
+            cadence: InputCadence::default(),
             queued_sfx: Vec::with_capacity(16),
             win95_digits: None,
             win95_infownd: None,
             tws_set,
             recorder,
             replay_player: None,
-            held_primary: None,
-            held_secondary: None,
         })
     }
 
@@ -144,41 +313,6 @@ impl BitsBattleEngine {
         }
     }
 
-    fn apply_recorded_input(&mut self, primary: Dir, secondary: Option<Dir>) {
-        if self.game.paused || self.game.autopsy != Autopsy::Alive {
-            return;
-        }
-        if let Some(sec) = secondary
-            && self.game.ruleset == Ruleset::AmigaLynx
-            && sec != primary
-            && sec != primary.turn_around()
-        {
-            self.recorder
-                .record(self.game.tws_tick, TwsMoveAction::Diagonal(primary, sec));
-            self.game.input_diagonal(primary, sec);
-        } else {
-            self.recorder
-                .record(self.game.tws_tick, TwsMoveAction::Dir(primary));
-            self.game.input_direction(primary);
-        }
-        self.check_finalize_recording();
-    }
-
-    fn check_finalize_recording(&mut self) {
-        if self.replay_player.is_none()
-            && !self.recorder.finalized
-            && self.game.autopsy == Autopsy::LevelComplete
-        {
-            let sol = self.recorder.finalize(self.game.tws_tick);
-            if self.tws_set.ruleset != self.game.ruleset && self.tws_set.solutions.is_empty() {
-                self.tws_set.ruleset = self.game.ruleset;
-            }
-            if self.tws_set.ruleset == self.game.ruleset {
-                self.tws_set.upsert_solution(sol);
-            }
-        }
-    }
-
     pub fn resize(&mut self, width: u32, height: u32) {
         self.renderer.resize(width, height);
     }
@@ -187,45 +321,13 @@ impl BitsBattleEngine {
     /// drive `.TWS` recording or visual replay playback, update 60fps physics/FX, and render WebGPU frame.
     pub fn tick_and_render(&mut self, dt_seconds: f32) {
         let dt = dt_seconds.clamp(0.0, 0.10);
-        let subtick_sec = self.game.ruleset.subtick_seconds();
-        let replay_speed = self
-            .replay_player
-            .as_ref()
-            .filter(|p| p.active)
-            .map(|p| p.speed_multiplier)
-            .unwrap_or(1.0);
-
-        if !self.game.paused && self.game.has_started_moving && self.game.autopsy == Autopsy::Alive
-        {
-            self.tick_accum = (self.tick_accum + dt * replay_speed).min(0.45);
-            while self.tick_accum >= subtick_sec && self.game.autopsy == Autopsy::Alive {
-                self.tick_accum -= subtick_sec;
-                self.game.step_20hz_subtick();
-
-                if let Some(player) = self.replay_player.as_mut() {
-                    if player.active && self.game.autopsy == Autopsy::Alive {
-                        player.dispatch_moves_for_current_tick(&mut self.game);
-                    }
-                    if self.game.autopsy != Autopsy::Alive {
-                        player.active = false;
-                    }
-                } else if self.game.autopsy == Autopsy::Alive
-                    && let Some(hdir) = self.held_primary
-                    && !self.game.chip_has_moved
-                {
-                    let allow = if self.game.is_sliding {
-                        hdir.delta() != self.game.slide_dir
-                    } else {
-                        true
-                    };
-                    if allow {
-                        self.apply_recorded_input(hdir, self.held_secondary);
-                    }
-                }
-
-                self.check_finalize_recording();
-            }
-        }
+        let replay_speed = self.cadence.step_simulation(
+            dt,
+            &mut self.game,
+            &mut self.recorder,
+            &mut self.tws_set,
+            self.replay_player.as_mut(),
+        );
 
         let (fx_events, sfx_events) = self.game.take_events();
         for s in sfx_events {
@@ -248,11 +350,15 @@ impl BitsBattleEngine {
 
     /// `dir_code`: `0 = Up/North`, `1 = Left/West`, `2 = Down/South`, `3 = Right/East`.
     pub fn press_dir(&mut self, dir_code: u8, camera_relative: bool) {
-        if self.replay_player.is_some() {
-            return;
-        }
         let mapped = self.map_input_dir(dir_code, camera_relative);
-        self.apply_recorded_input(mapped, self.held_secondary);
+        let replay_active = self.replay_player.is_some();
+        self.cadence.press_discrete(
+            &mut self.game,
+            &mut self.recorder,
+            &mut self.tws_set,
+            replay_active,
+            mapped,
+        );
     }
 
     /// Single-direction held update (`dir_code < 0` clears held state).
@@ -262,25 +368,18 @@ impl BitsBattleEngine {
 
     /// Two-key held update supporting subordinate perpendicular key for Atari Lynx Block Slapping!
     pub fn set_held_dirs(&mut self, primary_code: i32, secondary_code: i32, camera_relative: bool) {
-        if self.replay_player.is_some() {
-            self.held_primary = None;
-            self.held_secondary = None;
-            return;
-        }
-        self.held_primary = if primary_code < 0 {
+        let primary = if primary_code < 0 {
             None
         } else {
             Some(self.map_input_dir(primary_code as u8, camera_relative))
         };
-        self.held_secondary = if secondary_code < 0 {
+        let secondary = if secondary_code < 0 {
             None
         } else {
             Some(self.map_input_dir(secondary_code as u8, camera_relative))
         };
-        if self.held_primary.is_some() {
-            self.game.level_placard_visible = false;
-            self.game.has_started_moving = true;
-        }
+        self.cadence
+            .set_held_dirs(&mut self.game, self.replay_player.is_some(), primary, secondary);
     }
 
     pub fn dismiss_placard(&mut self) {
@@ -306,7 +405,7 @@ impl BitsBattleEngine {
         let next = Ruleset::from_u8(ruleset);
         if self.game.ruleset != next {
             self.game.ruleset = next;
-            self.tick_accum = 0.0;
+            self.cadence.reset();
             self.sync_glide_cadence();
             if self.tws_set.solutions.is_empty() {
                 self.tws_set.ruleset = next;
@@ -381,10 +480,8 @@ impl BitsBattleEngine {
             return false;
         }
         self.replay_player = None;
-        self.held_primary = None;
-        self.held_secondary = None;
+        self.cadence.reset();
         self.current_index = index;
-        self.tick_accum = 0.0;
         self.game.load_level(&self.levelset.levels[index]);
         self.recorder = TwsRecorder::new_for_game(&self.game);
         self.fx.reset_for_level(
@@ -502,9 +599,7 @@ impl BitsBattleEngine {
             return false;
         };
         self.current_index = level_index;
-        self.held_primary = None;
-        self.held_secondary = None;
-        self.tick_accum = 0.0;
+        self.cadence.reset();
         self.game.ruleset = self.tws_set.ruleset;
         self.sync_glide_cadence();
 
@@ -776,4 +871,164 @@ fn escape_json(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dat_parser::LevelData;
+    use crate::tiles::tile;
+    use crate::tws::verify_solution_headless;
+
+    fn open_hall_level() -> LevelData {
+        let mut upper = [tile::FLOOR; 1024];
+        let lower = [tile::FLOOR; 1024];
+        upper[5 * 32 + 5] = tile::CHIP_S;
+        upper[5 * 32 + 12] = tile::EXIT;
+        LevelData {
+            number: 1,
+            time_limit: 100,
+            chips_required: 0,
+            upper,
+            lower,
+            title: "TAP HALL".to_string(),
+            traps: Vec::new(),
+            clones: Vec::new(),
+            initial_monsters: Vec::new(),
+            hint: String::new(),
+            password: "TAPS".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_single_tap_never_bounces_across_rulesets_or_tick_phases() {
+        let lvl = open_hall_level();
+
+        // Test both MsWin95 (even AND odd starting current_tick) and AmigaLynx,
+        // including worst-case mid-subtick tick_accum phase and 180ms human tap duration!
+        for (ruleset, start_tick, start_accum) in [
+            (Ruleset::MsWin95, 0u16, 0.0f32),
+            (Ruleset::MsWin95, 1u16, 0.0f32),
+            (Ruleset::MsWin95, 1u16, 0.053f32),
+            (Ruleset::AmigaLynx, 0u16, 0.0f32),
+            (Ruleset::AmigaLynx, 3u16, 0.048f32),
+        ] {
+            let mut game = MsccGame::new(0x1234);
+            game.ruleset = ruleset;
+            game.current_tick = start_tick;
+            game.load_level(&lvl);
+            game.has_started_moving = true; // Even if world clock is already running!
+
+            let mut recorder = TwsRecorder::new_for_game(&game);
+            let mut tws_set = TwsSet {
+                ruleset,
+                recent_level: 1,
+                set_name: None,
+                solutions: Vec::new(),
+            };
+            let mut cadence = InputCadence {
+                tick_accum: start_accum,
+                ..Default::default()
+            };
+
+            // Keydown / pointerdown: press East and mark East held
+            cadence.press_discrete(&mut game, &mut recorder, &mut tws_set, false, Dir::East);
+            cadence.set_held_dirs(&mut game, false, Some(Dir::East), None);
+            assert_eq!(game.chip_x, 6);
+            assert_eq!(game.step_count, 1);
+
+            // Finger stays down for 183ms (~11 frames at 60fps), then releases!
+            for _ in 0..11 {
+                cadence.step_simulation(1.0 / 60.0, &mut game, &mut recorder, &mut tws_set, None);
+            }
+            cadence.set_held_dirs(&mut game, false, None, None);
+
+            // Run another 500ms after finger release to ensure zero buffered/ghost extra steps
+            for _ in 0..30 {
+                cadence.step_simulation(1.0 / 60.0, &mut game, &mut recorder, &mut tws_set, None);
+            }
+
+            assert_eq!(
+                game.chip_x, 6,
+                "Single tap moved more than 1 tile under {ruleset:?} (start_tick={start_tick}, accum={start_accum})"
+            );
+            assert_eq!(game.step_count, 1);
+        }
+    }
+
+    #[test]
+    fn test_double_tap_and_continuous_hold_move_and_record_cleanly() {
+        let lvl = open_hall_level();
+
+        // 1. Intentional rapid double-tap moves 2 squares
+        {
+            let mut game = MsccGame::new(0x2222);
+            game.ruleset = Ruleset::MsWin95;
+            game.current_tick = 1;
+            game.load_level(&lvl);
+            let mut recorder = TwsRecorder::new_for_game(&game);
+            let mut tws_set = TwsSet {
+                ruleset: Ruleset::MsWin95,
+                recent_level: 1,
+                set_name: None,
+                solutions: Vec::new(),
+            };
+            let mut cadence = InputCadence::default();
+
+            // Tap 1 (80ms)
+            cadence.press_discrete(&mut game, &mut recorder, &mut tws_set, false, Dir::East);
+            cadence.set_held_dirs(&mut game, false, Some(Dir::East), None);
+            for _ in 0..5 {
+                cadence.step_simulation(0.016, &mut game, &mut recorder, &mut tws_set, None);
+            }
+            cadence.set_held_dirs(&mut game, false, None, None);
+            for _ in 0..3 {
+                cadence.step_simulation(0.016, &mut game, &mut recorder, &mut tws_set, None);
+            }
+
+            // Tap 2 (80ms)
+            cadence.press_discrete(&mut game, &mut recorder, &mut tws_set, false, Dir::East);
+            cadence.set_held_dirs(&mut game, false, Some(Dir::East), None);
+            for _ in 0..5 {
+                cadence.step_simulation(0.016, &mut game, &mut recorder, &mut tws_set, None);
+            }
+            cadence.set_held_dirs(&mut game, false, None, None);
+            for _ in 0..20 {
+                cadence.step_simulation(0.016, &mut game, &mut recorder, &mut tws_set, None);
+            }
+
+            assert_eq!(game.chip_x, 7);
+            assert_eq!(game.step_count, 2);
+        }
+
+        // 2. Continuous hold walks all 7 squares into the Exit and produces a verified .TWS replay!
+        for ruleset in [Ruleset::MsWin95, Ruleset::AmigaLynx] {
+            let mut game = MsccGame::new(0x3333);
+            game.ruleset = ruleset;
+            game.load_level(&lvl);
+            let mut recorder = TwsRecorder::new_for_game(&game);
+            let mut tws_set = TwsSet {
+                ruleset,
+                recent_level: 1,
+                set_name: None,
+                solutions: Vec::new(),
+            };
+            let mut cadence = InputCadence::default();
+
+            cadence.press_discrete(&mut game, &mut recorder, &mut tws_set, false, Dir::East);
+            cadence.set_held_dirs(&mut game, false, Some(Dir::East), None);
+
+            for _ in 0..140 {
+                cadence.step_simulation(1.0 / 60.0, &mut game, &mut recorder, &mut tws_set, None);
+                if game.autopsy == Autopsy::LevelComplete {
+                    break;
+                }
+            }
+
+            assert_eq!(game.autopsy, Autopsy::LevelComplete);
+            assert_eq!(tws_set.solutions.len(), 1);
+            verify_solution_headless(&lvl, ruleset, &tws_set.solutions[0])
+                .expect("Held-walk recorded .TWS must verify deterministically");
+        }
+    }
 }

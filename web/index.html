@@ -3,46 +3,250 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#090c15" />
+  <meta name="theme-color" content="#0e141f" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Bit's Battle" />
   <title>Bit's Battle · 3D WebGPU · Win95 1:1 · Amiga Smooth</title>
+  <link rel="icon" type="image/svg+xml" href="./icons/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <main class="hud-shell" id="appStage" data-edition="0" data-ruleset="0">
-    <!-- Edge-to-edge Safe-Area Top Dock -->
-    <div class="top-dock">
-      <!-- Universal Edition & Ruleset Switcher Bar -->
-      <nav class="edition-bar" aria-label="Game Edition and Ruleset">
-        <div class="edition-pills" role="group" aria-label="Visual Edition">
-          <button type="button" class="edition-pill" data-edition-btn="0" aria-pressed="true">3D WebGPU</button>
-          <button type="button" class="edition-pill" data-edition-btn="1" aria-pressed="false">Win95 1:1</button>
-          <button type="button" class="edition-pill" data-edition-btn="2" aria-pressed="false">Amiga</button>
-        </div>
+    <!-- Accessible live region outside toolbar for action & controller announcements -->
+    <p class="sr-only" id="toolbarStatus" role="status" aria-live="polite"></p>
 
-        <div class="edition-right">
-          <button type="button" class="ruleset-pill" id="rulesetToggleBtn" title="Toggle simulation ruleset between strict Windows 95 CHIPS.EXE (110ms) and 4-Subtick Atari Lynx / Amiga (50ms)">
-            Rules: <strong id="rulesetLabel">Win95 MS</strong>
-          </button>
-          <button type="button" class="ruleset-pill import-pill" id="quickImportBtn" title="Load Win95 CHIPS.DAT, CHIPS.EXE, .WAV, community .CCL, or .TWS solution replays">
-            📂 <span id="assetBadgeText">Pack / .TWS</span>
-          </button>
-        </div>
-      </nav>
-
-      <!-- 3D WebGPU Glassmorphic HUD (shown in 3D WebGPU edition) -->
-      <header class="top-hud" id="modernTopHud">
-        <div class="brand-level-group">
-          <button type="button" class="pill-btn level-trigger" id="openLevelsBtn" aria-label="Open level selector and Win95 asset loader">
+    <!-- Material Design 3 Styled iPadOS / macOS Unified Top App Bar -->
+    <header class="md3-app-bar-shell">
+      <div
+        class="md3-app-bar"
+        id="topAppBar"
+        role="toolbar"
+        focusgroup="toolbar wrap"
+        aria-label="Bit's Battle controls"
+      >
+        <!-- Leading Group: App Emblem, Level Selector & Desktop Level Steppers -->
+        <div class="app-bar-group app-bar-leading" role="group" aria-label="Level navigation">
+          <button
+            type="button"
+            class="md3-tonal-pill level-trigger"
+            id="openLevelsBtn"
+            aria-label="Open levels, asset packs, and solution replays"
+            title="Levels, Packs &amp; .TWS Replays"
+          >
+            <img
+              class="app-bar-logo"
+              src="./icons/favicon.svg"
+              width="20"
+              height="20"
+              alt=""
+              aria-hidden="true"
+            />
             <span class="badge-num" id="hudLevelBadge">L1</span>
             <span class="level-name" id="hudLevelTitle">Silicon Sanctuary</span>
+            <span class="disclosure-chevron" aria-hidden="true">▾</span>
+          </button>
+
+          <button
+            type="button"
+            class="md3-icon-btn desktop-only-btn"
+            id="prevLevelBarBtn"
+            aria-label="Previous level"
+            title="Previous Level"
+          >
+            <span aria-hidden="true">◀</span>
+          </button>
+          <button
+            type="button"
+            class="md3-icon-btn desktop-only-btn"
+            id="nextLevelBarBtn"
+            aria-label="Next level"
+            title="Next Level"
+          >
+            <span aria-hidden="true">▶</span>
           </button>
         </div>
 
+        <span class="md3-divider" role="separator" aria-orientation="vertical"></span>
+
+        <!-- Center Group: Material Design 3 Outlined Segmented Button for Visual Edition -->
+        <div class="app-bar-group md3-segmented" role="group" aria-label="Visual edition">
+          <button
+            type="button"
+            class="md3-segment"
+            data-edition-btn="0"
+            aria-pressed="true"
+            title="3D WebGPU Graphical Upgrade Edition (E)"
+          >
+            <span class="seg-label-short">3D</span>
+            <span class="seg-label-wide"> WebGPU</span>
+          </button>
+          <button
+            type="button"
+            class="md3-segment"
+            data-edition-btn="1"
+            aria-pressed="false"
+            title="Windows 95 1:1 Authentic Edition (E)"
+          >
+            <span class="seg-label-short">Win95</span>
+          </button>
+          <button
+            type="button"
+            class="md3-segment"
+            data-edition-btn="2"
+            aria-pressed="false"
+            title="Amiga OCS Smooth-Scroll Edition (E)"
+          >
+            <span class="seg-label-short">Amiga</span>
+          </button>
+        </div>
+
+        <span class="md3-divider" role="separator" aria-orientation="vertical"></span>
+
+        <!-- Trailing Group: Ruleset, Bluetooth Controller Badge, MIDI Music, SFX, Restart & Quick Menu -->
+        <div class="app-bar-group app-bar-trailing" role="group" aria-label="Quick toggles and menu">
+          <button
+            type="button"
+            class="md3-assist-chip desktop-only-btn"
+            id="rulesetToggleBtn"
+            aria-label="Switch simulation ruleset"
+            title="Toggle Simulation Ruleset: Win95 MS (110ms) vs Atari Lynx (4-Subtick 50ms)"
+          >
+            <span class="chip-prefix">Rules</span>
+            <strong id="rulesetLabel">Win95 MS</strong>
+          </button>
+
+          <button
+            type="button"
+            class="md3-assist-chip gamepad-chip"
+            id="gamepadBadgeBtn"
+            data-connected="false"
+            aria-label="Bluetooth and USB controller status"
+            title="No controller detected — press any button on a paired Bluetooth or USB controller"
+          >
+            <span aria-hidden="true">🎮</span>
+            <span class="gamepad-chip-text" id="gamepadBadgeLabel">Pad</span>
+          </button>
+
+          <button
+            type="button"
+            class="md3-icon-btn"
+            id="musicBtn"
+            aria-label="MIDI music"
+            aria-pressed="false"
+            title="Toggle Freeware MIDI Music (B)"
+          >
+            <span aria-hidden="true">🎵</span>
+          </button>
+
+          <button
+            type="button"
+            class="md3-icon-btn desktop-only-btn"
+            id="soundBtn"
+            aria-label="Sound effects"
+            aria-pressed="true"
+            title="Toggle Sound Effects (M)"
+          >
+            <span id="soundIcon" aria-hidden="true">🔊</span>
+          </button>
+
+          <button
+            type="button"
+            class="md3-icon-btn"
+            id="restartBtn"
+            aria-label="Restart current level"
+            title="Restart Level (R)"
+          >
+            <span aria-hidden="true">↻</span>
+          </button>
+
+          <button
+            type="button"
+            class="md3-icon-btn menu-trigger-btn"
+            id="appMenuBtn"
+            popovertarget="appMenuPopover"
+            aria-expanded="false"
+            aria-label="More controls and menus"
+            title="Menus, MIDI Tracks, Cameras &amp; Quick Toggles"
+          >
+            <span aria-hidden="true">⋯</span>
+          </button>
+          <!-- Viewport-aware MD3 Control Center Popover (immediately after trigger) -->
+          <div id="appMenuPopover" popover="auto" class="md3-popover-panel" aria-label="Quick settings and menus">
+            <div class="popover-section">
+              <div class="popover-heading-row">
+                <span class="popover-overline">SIMULATION &amp; PACKS</span>
+                <span class="asset-pill-badge" id="assetBadgeText">Built-In</span>
+              </div>
+              <div class="md3-segmented full-width-seg" role="group" aria-label="Simulation ruleset">
+                <button type="button" class="md3-segment" data-ruleset-opt="0" aria-pressed="true">Win95 MS</button>
+                <button type="button" class="md3-segment" data-ruleset-opt="1" aria-pressed="false">Lynx 4-Tick</button>
+              </div>
+              <div class="popover-action-grid">
+                <button type="button" class="md3-menu-btn" id="menuLevelsBtn">🗂 Levels &amp; .TWS…</button>
+                <button type="button" class="md3-menu-btn" id="quickImportBtn">💿 Import Files…</button>
+                <button type="button" class="md3-menu-btn" id="menuPrevBtn">◀ Prev Level</button>
+                <button type="button" class="md3-menu-btn" id="menuNextBtn">Next Level ▶</button>
+              </div>
+            </div>
+
+            <hr class="md3-menu-hr" aria-hidden="true" />
+
+            <div class="popover-section">
+              <div class="popover-heading-row">
+                <span class="popover-overline">FREEWARE MIDI &amp; AUDIO</span>
+                <div class="mini-audio-row">
+                  <button type="button" class="md3-chip-toggle" id="menuMusicToggleBtn" aria-pressed="false">🎵 Music</button>
+                  <button type="button" class="md3-chip-toggle" id="menuSfxToggleBtn" aria-pressed="true">🔊 SFX</button>
+                </div>
+              </div>
+              <div class="midi-transport-row">
+                <select id="midiTrackSelect" class="md3-select" aria-label="Select MIDI soundtrack">
+                </select>
+                <button type="button" class="md3-icon-btn" id="midiNextTrackBtn" aria-label="Next MIDI track" title="Next MIDI Track (N)">
+                  <span aria-hidden="true">⏭</span>
+                </button>
+              </div>
+            </div>
+
+            <hr class="md3-menu-hr" aria-hidden="true" />
+
+            <div class="popover-section" id="popover3dCameraSection">
+              <div class="popover-heading-row">
+                <span class="popover-overline">3D CAMERA &amp; VIEW</span>
+                <button type="button" class="md3-chip-toggle" id="menuCamCycleBtn" title="Cycle 3D Camera (C)">
+                  Cam: <strong id="camModeLabel">3D</strong>
+                </button>
+              </div>
+              <div class="popover-cam-grid" role="group" aria-label="3D camera mode">
+                <button type="button" class="md3-chip-toggle" data-cam="0" aria-pressed="true">Diorama</button>
+                <button type="button" class="md3-chip-toggle" data-cam="1" aria-pressed="false">2D HD</button>
+                <button type="button" class="md3-chip-toggle" data-cam="2" aria-pressed="false">Chase 3D</button>
+                <button type="button" class="md3-chip-toggle" data-cam="3" aria-pressed="false">1st-Person</button>
+              </div>
+            </div>
+
+            <hr class="md3-menu-hr" aria-hidden="true" />
+
+            <div class="popover-section">
+              <div class="gamepad-status-box" id="menuGamepadStatus">
+                🎮 Bluetooth / USB Controller: Press any button to pair
+              </div>
+              <button type="button" class="md3-menu-btn full-width-btn" id="openFxBtn">
+                ✨ 3D Graphics, Touch D-Pad &amp; Controller Info…
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3D WebGPU Sub-Strip: Live Bits/Time Counters + Keys & Boots Inventory (hidden in Win95/Amiga where hardware LEDs show) -->
+      <div class="modern-substrip" id="modernTopHud">
         <div class="counters-group" role="status" aria-live="polite">
-          <div class="stat-chip chips-stat" title="Chips Remaining">
+          <div class="stat-chip chips-stat" title="Bits / Chips Remaining">
             <span class="stat-icon" aria-hidden="true">◈</span>
             <span class="stat-label">BITS</span>
             <strong class="stat-val" id="hudChipsLeft">0</strong>
@@ -54,47 +258,31 @@
           </div>
         </div>
 
-        <div class="actions-group">
-          <button type="button" class="icon-btn" id="restartBtn" aria-label="Restart current level" title="Restart Level (R)">
-            <span aria-hidden="true">↻</span>
-          </button>
-          <button type="button" class="icon-btn" id="camCycleBtn" aria-label="Switch 3D/2D camera mode" title="Switch Camera (C)">
-            <span id="camModeLabel">3D</span>
-          </button>
-          <button type="button" class="icon-btn" id="soundBtn" aria-label="Toggle audio" aria-pressed="true" title="Toggle Audio (M)">
-            <span id="soundIcon" aria-hidden="true">🔊</span>
-          </button>
-          <button type="button" class="icon-btn" id="openFxBtn" aria-label="Open graphics and controls settings" title="3D FX &amp; Settings">
-            <span aria-hidden="true">✨</span>
-          </button>
-        </div>
-      </header>
-
-      <!-- Compact 3D Inventory Strip -->
-      <aside class="inventory-strip" id="modernInvStrip" aria-label="Inventory">
-        <div class="inv-slot key-blue" id="invKeyBlue" data-active="false" title="Blue Keys">
-          <span class="inv-dot" aria-hidden="true">🔑</span>
-          <span class="inv-count" id="cntKeyBlue">0</span>
-        </div>
-        <div class="inv-slot key-red" id="invKeyRed" data-active="false" title="Red Keys">
-          <span class="inv-dot" aria-hidden="true">🔑</span>
-          <span class="inv-count" id="cntKeyRed">0</span>
-        </div>
-        <div class="inv-slot key-green" id="invKeyGreen" data-active="false" title="Green Master Key">
-          <span class="inv-dot" aria-hidden="true">🔑</span>
-          <span class="inv-count" id="cntKeyGreen">0</span>
-        </div>
-        <div class="inv-slot key-yellow" id="invKeyYellow" data-active="false" title="Yellow Keys">
-          <span class="inv-dot" aria-hidden="true">🔑</span>
-          <span class="inv-count" id="cntKeyYellow">0</span>
-        </div>
-        <span class="inv-sep" aria-hidden="true"></span>
-        <div class="inv-slot boot-slot" id="invBootFlipper" data-active="false" title="Flippers">🏊</div>
-        <div class="inv-slot boot-slot" id="invBootFire" data-active="false" title="Fire Boots">🔥</div>
-        <div class="inv-slot boot-slot" id="invBootSkate" data-active="false" title="Ice Skates">⛸</div>
-        <div class="inv-slot boot-slot" id="invBootSuction" data-active="false" title="Suction Boots">🧲</div>
-      </aside>
-    </div>
+        <aside class="inventory-strip" id="modernInvStrip" aria-label="Inventory">
+          <div class="inv-slot key-blue" id="invKeyBlue" data-active="false" title="Blue Keys">
+            <span class="inv-dot" aria-hidden="true">🔑</span>
+            <span class="inv-count" id="cntKeyBlue">0</span>
+          </div>
+          <div class="inv-slot key-red" id="invKeyRed" data-active="false" title="Red Keys">
+            <span class="inv-dot" aria-hidden="true">🔑</span>
+            <span class="inv-count" id="cntKeyRed">0</span>
+          </div>
+          <div class="inv-slot key-green" id="invKeyGreen" data-active="false" title="Green Master Key">
+            <span class="inv-dot" aria-hidden="true">🔑</span>
+            <span class="inv-count" id="cntKeyGreen">0</span>
+          </div>
+          <div class="inv-slot key-yellow" id="invKeyYellow" data-active="false" title="Yellow Keys">
+            <span class="inv-dot" aria-hidden="true">🔑</span>
+            <span class="inv-count" id="cntKeyYellow">0</span>
+          </div>
+          <span class="inv-sep" aria-hidden="true"></span>
+          <div class="inv-slot boot-slot" id="invBootFlipper" data-active="false" title="Flippers">🏊</div>
+          <div class="inv-slot boot-slot" id="invBootFire" data-active="false" title="Fire Boots">🔥</div>
+          <div class="inv-slot boot-slot" id="invBootSkate" data-active="false" title="Ice Skates">⛸</div>
+          <div class="inv-slot boot-slot" id="invBootSuction" data-active="false" title="Suction Boots">🧲</div>
+        </aside>
+      </div>
+    </header>
 
     <!-- Adaptive Board Window: Full-Bleed in 3D WebGPU, Authentic Beveled Window in Win95 1:1 & Amiga -->
     <section class="board-window" id="boardWindow" aria-label="Game Viewport Window">
@@ -105,7 +293,8 @@
           <span class="classic-window-title" id="classicWindowTitle">Bit's Battle - Windows 95 Edition</span>
         </div>
         <div class="classic-caption-btns">
-          <button type="button" class="classic-cap-btn" id="classicSoundBtn" aria-label="Toggle sound" title="Toggle Sound (M)">🔊</button>
+          <button type="button" class="classic-cap-btn" id="classicMusicBtn" aria-label="Toggle MIDI music" title="Toggle MIDI Music (B)">🎵</button>
+          <button type="button" class="classic-cap-btn" id="classicSoundBtn" aria-label="Toggle sound effects" title="Toggle Sound Effects (M)">🔊</button>
           <button type="button" class="classic-cap-btn" id="classicSettingsBtn" aria-label="Controls and settings" title="Settings">?</button>
         </div>
       </div>
@@ -116,7 +305,7 @@
         <button type="button" class="classic-menu-item" id="classicRestartMenuBtn"><u>R</u>estart</button>
         <button type="button" class="classic-menu-item" id="classicPrevMenuBtn" title="Previous Level">◀ Prev</button>
         <button type="button" class="classic-menu-item" id="classicNextMenuBtn" title="Next Level">Next ▶</button>
-        <button type="button" class="classic-menu-item" id="classicImportMenuBtn"><u>W</u>in95 Files…</button>
+        <button type="button" class="classic-menu-item" id="classicImportMenuBtn"><u>F</u>iles…</button>
       </div>
 
       <!-- Classic Client Area (9x9 Sunken Playfield + Authentic Right LED Sidebar) -->
@@ -256,32 +445,38 @@
     </footer>
   </main>
 
-  <!-- Native Modal Dialog: Levels & Local Win95 Game Copy Importer -->
+  <!-- Native Modal Dialog: Levels, MIDI & Local Win95 Game Copy Importer -->
   <dialog id="levelsDialog" closedby="any" aria-labelledby="levelsDialogTitle">
     <div class="dialog-header">
-      <h1 id="levelsDialogTitle">Levels, Win95 Assets &amp; .TWS Replays</h1>
+      <h1 id="levelsDialogTitle">Levels, Packs, MIDI &amp; .TWS Replays</h1>
       <form method="dialog">
-        <button value="close" class="icon-btn" aria-label="Close levels dialog" autofocus>✕</button>
+        <button value="close" class="md3-icon-btn" aria-label="Close levels dialog" autofocus>✕</button>
       </form>
     </div>
 
     <div class="dialog-section">
       <p class="dialog-sub">
-        Import or drag-and-drop your Windows 95 files (<code>CHIPS.DAT</code>, <code>CHIPS.EXE</code>, <code>*.WAV</code>), community MS/Lynx packs (<code>.CCL</code> / <code>0x0003AAAC</code>), and Tile World solution replays (<code>.TWS</code>). Everything runs <strong>100% locally</strong> in Rust WebAssembly.
+        Import or drag-and-drop Windows 95 files (<code>CHIPS.DAT</code>, <code>CHIPS.EXE</code>, <code>*.WAV</code>, <code>CHIP01.MID</code> / <code>*.MID</code>), community MS/Lynx packs (<code>.CCL</code>), and Tile World solution replays (<code>.TWS</code>). Everything runs <strong>100% locally</strong> in Rust WebAssembly.
       </p>
       <div class="file-row">
         <label class="primary-btn file-label">
-          <span>💿 Import .DAT / .CCL / .TWS / .EXE / .WAV</span>
-          <input type="file" id="datFileInput" multiple accept=".dat,.ccl,.tws,.exe,.bmp,.wav,.DAT,.CCL,.TWS,.EXE,.BMP,.WAV" hidden />
+          <span>💿 Import .DAT / .CCL / .TWS / .MID / .EXE / .WAV</span>
+          <input
+            type="file"
+            id="datFileInput"
+            multiple
+            accept=".dat,.ccl,.tws,.mid,.midi,.exe,.bmp,.wav,.DAT,.CCL,.TWS,.MID,.MIDI,.EXE,.BMP,.WAV"
+            hidden
+          />
         </label>
         <button type="button" class="ghost-btn" id="restoreShowcaseBtn">★ Built-in 3D Pack</button>
         <button type="button" class="ghost-btn" id="verifyTwsBtn" title="Headlessly verify all loaded/recorded .TWS solutions against active pack">⚡ Verify .TWS</button>
         <button type="button" class="ghost-btn" id="exportTwsBtn" title="Download recorded/loaded solutions as a standard Tile World .TWS file">⬇ Export .TWS</button>
         <button type="button" class="ghost-btn" id="exportCclBtn">⬇ Export .CCL</button>
-        <button type="button" class="ghost-btn" id="clearWin95AssetsBtn" title="Clear cached Win95 graphics, WAVs, and solutions">↺ Clean-Room Reset</button>
+        <button type="button" class="ghost-btn" id="clearWin95AssetsBtn" title="Clear cached Win95 graphics, WAVs, MIDIs, and solutions">↺ Clean-Room Reset</button>
       </div>
       <p class="asset-status-line" id="win95AssetStatusLine">
-        Assets: Clean-Room Built-In (drop CHIPS.DAT / CHIPS.EXE / *.WAV anytime)
+        Assets: Clean-Room Built-In (drop CHIPS.DAT / CHIPS.EXE / *.WAV / *.MID anytime)
       </p>
       <div class="password-row">
         <input type="text" id="passwordInput" maxlength="12" placeholder="Jump by level # or password (e.g. BDHP, MAGMA)" aria-label="Level number or password" />
@@ -293,16 +488,26 @@
     <div class="level-grid" id="levelListContainer" role="region" aria-label="Available Levels" tabindex="0"></div>
   </dialog>
 
-  <!-- Native Modal Dialog: 3D Graphical Upgrade, Edition & Controls Inspector -->
+  <!-- Native Modal Dialog: 3D Graphical Upgrade, Bluetooth Controller & Controls Inspector -->
   <dialog id="fxDialog" closedby="any" aria-labelledby="fxDialogTitle">
     <div class="dialog-header">
-      <h1 id="fxDialogTitle">Engine, Editions &amp; FX Settings</h1>
+      <h1 id="fxDialogTitle">3D Graphics, Touch &amp; Bluetooth Controller</h1>
       <form method="dialog">
-        <button value="close" class="icon-btn" aria-label="Close graphics settings" autofocus>✕</button>
+        <button value="close" class="md3-icon-btn" aria-label="Close graphics settings" autofocus>✕</button>
       </form>
     </div>
 
     <div class="dialog-section fx-controls">
+      <div class="controller-card" id="fxGamepadCard">
+        <div class="controller-card-title" id="fxGamepadTitle">🎮 Bluetooth / USB Controller: Standby</div>
+        <p class="controller-card-sub">
+          <strong>D-Pad / Left Stick:</strong> Single-tap 1-tile precision &amp; smooth hold ·
+          <strong>Right Stick:</strong> 3D Camera Orbit · <strong>L2/R2:</strong> Zoom ·
+          <strong>A:</strong> Confirm · <strong>Y:</strong> Restart · <strong>X:</strong> Camera/Rules ·
+          <strong>L1/R1:</strong> Prev/Next Level · <strong>Select:</strong> Edition · <strong>Start:</strong> Levels
+        </p>
+      </div>
+
       <label class="switch-row">
         <input type="checkbox" id="chkLiquids" checked />
         <span><strong>3D Shallow-Water Liquids</strong> — Interactive 96×96 ripple waves, Fresnel &amp; caustics (3D mode)</span>

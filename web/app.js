@@ -1,6 +1,16 @@
 import init, { BitsBattleEngine } from "./pkg/bits_battle.js";
+import { MidiSynthPlayer } from "./midi_player.js";
 
-// Safari progressive enhancement fallback for <dialog closedby="any"> light-dismiss
+// ============================================================================
+// Progressive Enhancement Fallbacks (Modern Web Guidance compliant)
+// ============================================================================
+
+// 1. Conditionally load Popover polyfill ONLY when native Popover API is absent
+if (!Object.hasOwn(HTMLElement.prototype, "popover")) {
+  import("https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js").catch(() => {});
+}
+
+// 2. Safari progressive enhancement fallback for <dialog closedby="any"> light-dismiss
 if (!("closedBy" in HTMLDialogElement.prototype)) {
   const outside = (e, dialog) => {
     const r = dialog.getBoundingClientRect();
@@ -15,6 +25,62 @@ if (!("closedBy" in HTMLDialogElement.prototype)) {
       if (pressedOutside && outside(e, dialog)) dialog.close();
     });
   }
+}
+
+// 3. Roving-tabindex fallback for `focusgroup="toolbar wrap"` when native focusgroup is unsupported
+function wireToolbarFocusgroupFallback(bar) {
+  if (!bar || "focusGroup" in HTMLElement.prototype) return;
+  const getVisibleButtons = () =>
+    [...bar.querySelectorAll(":scope > [role='group'] > button")].filter(
+      (b) => b.offsetParent !== null && !b.disabled && b.getAttribute("aria-disabled") !== "true"
+    );
+
+  const syncInitialTabStops = () => {
+    const items = getVisibleButtons();
+    if (!items.length) return;
+    if (!items.some((b) => b.tabIndex === 0)) {
+      items.forEach((b, i) => {
+        b.tabIndex = i === 0 ? 0 : -1;
+      });
+    }
+  };
+  syncInitialTabStops();
+  window.addEventListener("resize", syncInitialTabStops);
+
+  bar.addEventListener("focusin", ({ target }) => {
+    const items = getVisibleButtons();
+    if (items.includes(target)) {
+      items.forEach((b) => {
+        b.tabIndex = b === target ? 0 : -1;
+      });
+    }
+  });
+
+  bar.addEventListener("keydown", (e) => {
+    if (!document.activeElement || !document.activeElement.matches(":focus-visible")) return;
+    const items = getVisibleButtons();
+    const cur = items.indexOf(document.activeElement);
+    if (cur < 0) return;
+    const rtl = getComputedStyle(bar).direction === "rtl";
+    let next = -1;
+    if (e.key === "ArrowRight") {
+      next = (cur + (rtl ? -1 : 1) + items.length) % items.length;
+    } else if (e.key === "ArrowLeft") {
+      next = (cur + (rtl ? 1 : -1) + items.length) % items.length;
+    } else if (e.key === "Home") {
+      next = 0;
+    } else if (e.key === "End") {
+      next = items.length - 1;
+    }
+    if (next >= 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      items.forEach((b, i) => {
+        b.tabIndex = i === next ? 0 : -1;
+      });
+      items[next].focus();
+    }
+  });
 }
 
 // Exact CHIPS.EXE (`data.asm`) mapping from SoundEffect ID (0..=14) to Win95 .WAV filename
@@ -36,7 +102,7 @@ const WAV_NAME_TO_IDS = {
 };
 
 // ============================================================================
-// IndexedDB Persistence for User-Supplied Win95 Files (100% Client-Side)
+// IndexedDB Persistence for User-Supplied Win95 / Community / MIDI Files
 // ============================================================================
 const IDB_NAME = "bits-battle-win95-db";
 const IDB_STORE = "assets";
@@ -107,7 +173,7 @@ async function idbClearAll() {
 }
 
 // ============================================================================
-// Hybrid Win95 .WAV Sample Player + Clean-Room WebAudio Synthesizer
+// Hybrid Win95 .WAV Sample Player + Clean-Room WebAudio SFX Synthesizer
 // ============================================================================
 class MsccSynth {
   constructor() {
@@ -127,12 +193,13 @@ class MsccSynth {
   }
 
   unlock() {
-    if (!this.enabled) return;
     const ctx = this.ensureContext();
     if (ctx && ctx.state === "suspended") {
       ctx.resume().catch(() => {});
     }
-    this.decodePendingWavs();
+    if (this.enabled) {
+      this.decodePendingWavs();
+    }
   }
 
   registerWavBytes(fileName, bytes) {
@@ -279,7 +346,6 @@ class MsccSynth {
 // ============================================================================
 // Authentic 3-Digit 17x23 LED Counter Renderer (`#200` DIB + Clean-Room 7-Seg)
 // ============================================================================
-// 7-segment bitmask: [top, topL, topR, mid, botL, botR, bot]
 const SEG7_MASKS = {
   0: 0b1110111,
   1: 0b0010010,
@@ -291,11 +357,11 @@ const SEG7_MASKS = {
   7: 0b1010010,
   8: 0b1111111,
   9: 0b1111011,
-  10: 0b0000000, // Blank (unlit segments still faintly visible!)
-  11: 0b0001000, // '-' dash for untimed '---'
+  10: 0b0000000,
+  11: 0b0001000,
 };
 
-let authenticDigitsSheetCanvas = null; // 17x552 offscreen canvas extracted from CHIPS.EXE #200
+let authenticDigitsSheetCanvas = null;
 
 function installAuthenticDigitsRgba(rgbaBytes) {
   if (!rgbaBytes || rgbaBytes.length !== 17 * 552 * 4) {
@@ -311,10 +377,6 @@ function installAuthenticDigitsRgba(rgbaBytes) {
   authenticDigitsSheetCanvas = off;
 }
 
-/**
- * Compute exact 3 glyph codes `[d2, d1, d0]` matching `CHIPS.EXE/seg2.asm:COUNTERWNDPROC`:
- * `0..9` = digits, `10` = leading blank, `11` = `-` (untimed `---`).
- */
 function counterGlyphs(value, untimed = false) {
   if (untimed) return [11, 11, 11];
   const v = Math.max(0, Math.min(999, Math.floor(value)));
@@ -326,30 +388,23 @@ function counterGlyphs(value, untimed = false) {
   return [g2, g1, d0];
 }
 
-/**
- * Draw 3-digit `51x23` LED readout.
- * `highlightGreen = true` corresponds to `CHIPS.EXE` `color = 0` (`colorOffset = 0`, bright green
- * used for 0 chips remaining or <= 15s low time), while `false` uses standard yellow (`colorOffset = 12`).
- */
 function paintLedCanvas(canvasEl, value, { untimed = false, highlightGreen = false, amiga = false } = {}) {
   const ctx = canvasEl.getContext("2d");
   if (!ctx) return;
   const glyphs = counterGlyphs(value, untimed);
 
-  // Use authentic CHIPS.EXE #200 bitmap sheet when loaded in Win95 mode!
   if (!amiga && authenticDigitsSheetCanvas) {
     const colorOffset = highlightGreen ? 0 : 12;
     ctx.fillStyle = "#000000";
     ctx.fillRect(0, 0, 51, 23);
     for (let i = 0; i < 3; i++) {
-      const ptrIdx = glyphs[i] + colorOffset; // 0..23 from bottom of 200.bmp
+      const ptrIdx = glyphs[i] + colorOffset;
       const ySrc = (23 - ptrIdx) * 23;
       ctx.drawImage(authenticDigitsSheetCanvas, 0, ySrc, 17, 23, i * 17, 0, 17, 23);
     }
     return;
   }
 
-  // Clean-room crisp 17x23 7-segment LED pixel renderer
   ctx.fillStyle = "#000000";
   ctx.fillRect(0, 0, 51, 23);
 
@@ -368,20 +423,21 @@ function paintLedCanvas(canvasEl, value, { untimed = false, highlightGreen = fal
       ctx.fillStyle = mask & bit ? litCol : dimCol;
       ctx.fillRect(ox + x, y, w, h);
     };
-    seg(0b1000000, 4, 2, 9, 2);   // top
-    seg(0b0100000, 2, 4, 2, 6);   // top-left
-    seg(0b0010000, 13, 4, 2, 6);  // top-right
-    seg(0b0001000, 4, 10, 9, 2);  // middle
-    seg(0b0000100, 2, 12, 2, 7);  // bottom-left
-    seg(0b0000010, 13, 12, 2, 7); // bottom-right
-    seg(0b0000001, 4, 19, 9, 2);  // bottom
+    seg(0b1000000, 4, 2, 9, 2);
+    seg(0b0100000, 2, 4, 2, 6);
+    seg(0b0010000, 13, 4, 2, 6);
+    seg(0b0001000, 4, 10, 9, 2);
+    seg(0b0000100, 2, 12, 2, 7);
+    seg(0b0000010, 13, 12, 2, 7);
+    seg(0b0000001, 4, 19, 9, 2);
   }
 }
 
 // ============================================================================
-// Engine & UI State
+// Engine, MIDI Player, & UI State
 // ============================================================================
 const synth = new MsccSynth();
+const midiPlayer = new MidiSynthPlayer(() => synth.ensureContext());
 const CAM_SHORT_NAMES = ["3D", "2D", "CHS", "1P"];
 const RULESET_NAMES = ["Win95 MS", "Lynx 4-Tick"];
 const REPLAY_SPEEDS = [1, 2, 4];
@@ -392,6 +448,9 @@ const bootOverlay = document.getElementById("bootOverlay");
 const bootMessage = document.getElementById("bootMessage");
 const levelsDialog = document.getElementById("levelsDialog");
 const fxDialog = document.getElementById("fxDialog");
+const appMenuBtn = document.getElementById("appMenuBtn");
+const appMenuPopover = document.getElementById("appMenuPopover");
+const toolbarStatus = document.getElementById("toolbarStatus");
 
 const ledLevelCanvas = document.getElementById("ledLevelCanvas");
 const ledTimeCanvas = document.getElementById("ledTimeCanvas");
@@ -411,6 +470,17 @@ let currentReplaySpeedIdx = 0;
 let fpsFrames = 0;
 let fpsAccum = 0;
 let currentFps = 60;
+
+function announceStatus(msg) {
+  if (toolbarStatus) {
+    toolbarStatus.textContent = msg;
+  }
+}
+
+function unlockAllAudio() {
+  synth.unlock();
+  midiPlayer.unlockAndResumeIfEnabled();
+}
 
 function computeCanvasPixels() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -436,24 +506,64 @@ function syncCanvasSize() {
   }
 }
 
+function syncMidiUI() {
+  const on = midiPlayer.enabled;
+  const select = document.getElementById("midiTrackSelect");
+  const curTrack = midiPlayer.getCurrentTrack();
+
+  document.getElementById("musicBtn").setAttribute("aria-pressed", String(on));
+  document.getElementById("menuMusicToggleBtn").setAttribute("aria-pressed", String(on));
+  document.getElementById("classicMusicBtn").style.opacity = on ? "1" : "0.55";
+  const trackLabel = curTrack ? curTrack.name : "Freeware MIDI";
+  document.getElementById("musicBtn").title =
+    `${on ? "MIDI Music On" : "MIDI Music Off"} · ${trackLabel} (B to toggle, N for next track)`;
+
+  if (select) {
+    if (select.options.length !== midiPlayer.tracks.length) {
+      select.replaceChildren();
+      midiPlayer.tracks.forEach((tr, i) => {
+        const opt = document.createElement("option");
+        opt.value = String(i);
+        opt.textContent = tr.builtin ? `🎵 ${tr.name}` : `💿 ${tr.name}`;
+        select.appendChild(opt);
+      });
+    } else {
+      midiPlayer.tracks.forEach((tr, i) => {
+        const want = tr.builtin ? `🎵 ${tr.name}` : `💿 ${tr.name}`;
+        if (select.options[i] && select.options[i].textContent !== want) {
+          select.options[i].textContent = want;
+        }
+      });
+    }
+    select.value = String(midiPlayer.currentTrackIndex);
+  }
+}
+
+midiPlayer.onStateChange = () => {
+  syncMidiUI();
+  updateAssetStatusUI();
+};
+
 function updateAssetStatusUI() {
   const parts = [];
   if (hasAuthenticDat) parts.push("CHIPS.DAT");
   if (hasAuthenticExe) parts.push(authenticDigitsSheetCanvas ? "CHIPS.EXE (OBJ32_4 + #200 LED)" : "OBJ32_4.BMP");
   if (synth.loadedWavNames.size > 0) parts.push(`${synth.loadedWavNames.size} .WAVs`);
+  const userMidis = midiPlayer.tracks.filter((t) => !t.builtin).length;
+  if (userMidis > 0) parts.push(`${userMidis} .MID`);
 
   const line = document.getElementById("win95AssetStatusLine");
-  const pill = document.getElementById("quickImportBtn");
   const badgeText = document.getElementById("assetBadgeText");
 
   if (parts.length > 0) {
-    line.textContent = `Loaded Local Win95 Assets: ${parts.join(" + ")}`;
-    pill.dataset.authentic = "true";
+    line.textContent = `Loaded Local Assets: ${parts.join(" + ")}`;
+    badgeText.dataset.authentic = "true";
     badgeText.textContent = "Win95 ✓";
   } else {
-    line.textContent = "Assets: Clean-Room Built-In (drop CHIPS.DAT / CHIPS.EXE / .CCL / .TWS / *.WAV)";
-    pill.dataset.authentic = "false";
-    badgeText.textContent = "Pack / .TWS";
+    line.textContent =
+      "Assets: Clean-Room Built-In + 3 Freeware FM .MIDs (drop CHIPS.DAT / CHIPS.EXE / .CCL / .TWS / *.WAV / *.MID)";
+    badgeText.dataset.authentic = "false";
+    badgeText.textContent = "Built-In";
   }
 }
 
@@ -462,7 +572,7 @@ function setEditionUI(edition) {
   const ed = Number(edition) || 0;
   engine.set_edition(ed);
   appStage.dataset.edition = String(ed);
-  for (const btn of document.querySelectorAll(".edition-pill[data-edition-btn]")) {
+  for (const btn of document.querySelectorAll("[data-edition-btn]")) {
     btn.setAttribute("aria-pressed", String(Number(btn.dataset.editionBtn) === ed));
   }
 
@@ -478,7 +588,6 @@ function setEditionUI(edition) {
     titleEl.textContent = "BIT'S BATTLE · AMIGA OCS SMOOTH";
   }
 
-  // Wait one layout tick for CSS flex/aspect-ratio resize, then sync WebGPU swapchain
   requestAnimationFrame(() => {
     syncCanvasSize();
     lastHudJson = "";
@@ -490,6 +599,9 @@ function syncRulesetPillFromEngine() {
   const rs = engine.get_ruleset();
   appStage.dataset.ruleset = String(rs);
   document.getElementById("rulesetLabel").textContent = RULESET_NAMES[rs] || "Win95 MS";
+  for (const btn of document.querySelectorAll("[data-ruleset-opt]")) {
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.rulesetOpt) === rs));
+  }
 }
 
 function setRulesetUI(ruleset) {
@@ -499,13 +611,14 @@ function setRulesetUI(ruleset) {
   syncRulesetPillFromEngine();
   hideOutcome();
   lastHudJson = "";
+  announceStatus(`Ruleset switched to ${RULESET_NAMES[rs]}`);
 }
 
 function setCameraModeUI(mode) {
   if (!engine) return;
   engine.set_camera_mode(mode);
   document.getElementById("camModeLabel").textContent = CAM_SHORT_NAMES[mode] || "3D";
-  for (const btn of document.querySelectorAll(".cam-pill[data-cam]")) {
+  for (const btn of document.querySelectorAll("[data-cam]")) {
     btn.setAttribute("aria-pressed", String(Number(btn.dataset.cam) === mode));
   }
 }
@@ -549,7 +662,7 @@ function refreshLevelsModal() {
 
     const sub = document.createElement("span");
     sub.style.fontSize = "0.75rem";
-    sub.style.color = "#9db0ce";
+    sub.style.color = "#b7c4dc";
     sub.textContent = `◈ ${lvl.chips} chips · ⏱ ${lvl.time === 0 ? "Untimed" : lvl.time + "s"}`;
     bottomRow.appendChild(sub);
 
@@ -592,7 +705,6 @@ function hideOutcome() {
 }
 
 function updateHud(state) {
-  // 1. Modern 3D Top HUD
   document.getElementById("hudLevelBadge").textContent = `L${state.levelNumber}`;
   document.getElementById("hudLevelTitle").textContent =
     state.title || `Level ${state.levelNumber}`;
@@ -608,7 +720,6 @@ function updateHud(state) {
     timeWrap.dataset.low = String(state.time <= 15 && state.time > 0);
   }
 
-  // Modern Keys & Boots
   const keyIds = [
     ["invKeyBlue", "cntKeyBlue", "cSlotKeyBlue", "cCntBlue"],
     ["invKeyRed", "cntKeyRed", "cSlotKeyRed", "cCntRed"],
@@ -637,7 +748,6 @@ function updateHud(state) {
     document.getElementById(cid).dataset.active = activeStr;
   });
 
-  // 2. Classic Win95 / Amiga 3-Digit LED Counters & Placard
   const isAmiga = state.edition === 2;
   paintLedCanvas(ledLevelCanvas, state.levelNumber, {
     untimed: false,
@@ -657,7 +767,6 @@ function updateHud(state) {
 
   document.getElementById("classicScoreVal").textContent = String(state.totalScore);
 
-  // Floating Win95 Level / Password Placard (shown in Win95 1:1 mode until first input)
   const placard = document.getElementById("win95Placard");
   if (state.edition === 1 && state.placardVisible && state.status === 0) {
     document.getElementById("placardLevelText").textContent = `Level ${state.levelNumber}`;
@@ -675,7 +784,6 @@ function updateHud(state) {
     placard.hidden = true;
   }
 
-  // Classic Sidebar Hint swap (exact CHIPS.EXE behavior: Hint replaces Inventory box while on '?')
   const hasHint = Boolean(state.hintVisible && state.hint);
   document.getElementById("classicInvGrid").hidden = hasHint;
   const classicHintBox = document.getElementById("classicHintBox");
@@ -684,7 +792,6 @@ function updateHud(state) {
     document.getElementById("classicHintText").textContent = state.hint;
   }
 
-  // 3D Hint toast
   const hintBanner = document.getElementById("hintBanner");
   if (state.edition === 0 && hasHint) {
     document.getElementById("hintText").textContent = state.hint;
@@ -693,9 +800,12 @@ function updateHud(state) {
     hintBanner.hidden = true;
   }
 
-  // Live .TWS Replay Transport Bar
   appStage.dataset.ruleset = String(state.ruleset);
   document.getElementById("rulesetLabel").textContent = RULESET_NAMES[state.ruleset] || "Win95 MS";
+  for (const btn of document.querySelectorAll("[data-ruleset-opt]")) {
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.rulesetOpt) === state.ruleset));
+  }
+
   const replayBar = document.getElementById("replayBar");
   if (state.replayActive) {
     document.getElementById("replayProgressText").textContent =
@@ -705,7 +815,6 @@ function updateHud(state) {
     replayBar.hidden = true;
   }
 
-  // Death / Victory card (with Win95 Score Breakdown, .TWS Replay & Melinda 10-try Skip Offer)
   if (state.status !== lastStatus) {
     lastStatus = state.status;
     const card = document.getElementById("outcomeCard");
@@ -749,9 +858,9 @@ function updateHud(state) {
 }
 
 // ============================================================================
-// Multi-File Win95 Importer (.DAT / .CCL / CHIPS.EXE / OBJ32_4.BMP / *.WAV)
+// Multi-File Importer (.DAT / .CCL / .TWS / .MID / CHIPS.EXE / OBJ32_4.BMP / *.WAV)
 // ============================================================================
-async function applySingleAssetBytes(fileName, bytes, { persist = true } = {}) {
+async function applySingleAssetBytes(fileName, bytes, { persist = true, autoPlayMidi = false } = {}) {
   if (!engine) return false;
   const lower = fileName.toLowerCase();
 
@@ -767,6 +876,15 @@ async function applySingleAssetBytes(fileName, bytes, { persist = true } = {}) {
     engine.load_tws_bytes(bytes);
     syncRulesetPillFromEngine();
     if (persist) await idbPut("tws", { name: fileName, bytes });
+    return true;
+  }
+
+  if (lower.endsWith(".mid") || lower.endsWith(".midi")) {
+    midiPlayer.registerMidiBytes(fileName, bytes, { autoSelect: true });
+    if (autoPlayMidi && !midiPlayer.enabled) {
+      setMidiEnabled(true);
+    }
+    if (persist) await idbPut(`mid:${lower}`, { name: fileName, bytes });
     return true;
   }
 
@@ -798,14 +916,16 @@ async function importWin95FileList(fileList, { autoSwitchToWin95 = true } = {}) 
   let importedExeOrDat = false;
   const errors = [];
 
-  // Process .EXE / .BMP / .WAV first, then .DAT / .CCL, then .TWS solutions last!
   const fileRank = (name) => (/\.(tws)$/i.test(name) ? 2 : /\.(dat|ccl)$/i.test(name) ? 1 : 0);
   const files = [...fileList].sort((a, b) => fileRank(a.name) - fileRank(b.name));
 
   for (const file of files) {
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const ok = await applySingleAssetBytes(file.name, bytes, { persist: true });
+      const ok = await applySingleAssetBytes(file.name, bytes, {
+        persist: true,
+        autoPlayMidi: /\.(mid|midi)$/i.test(file.name),
+      });
       if (ok && /\.(dat|ccl|exe|bmp)$/i.test(file.name)) {
         importedExeOrDat = true;
       }
@@ -819,16 +939,16 @@ async function importWin95FileList(fileList, { autoSwitchToWin95 = true } = {}) 
   }
   hideOutcome();
   updateAssetStatusUI();
+  syncMidiUI();
   if (levelsDialog.open) refreshLevelsModal();
   lastHudJson = "";
 
   if (errors.length > 0) {
-    console.warn("Win95 asset import warnings:", errors);
+    console.warn("Asset import warnings:", errors);
   }
 }
 
 async function restoreCachedOrLocalWin95Assets() {
-  // 1. Restore any files previously imported into browser IndexedDB
   const cached = await idbGetAll();
   let restoredAny = false;
 
@@ -843,6 +963,11 @@ async function restoreCachedOrLocalWin95Assets() {
     if (typeof k === "string" && k.startsWith("wav:")) {
       await applySingleAssetBytes(k.slice(4), v, { persist: false });
       restoredAny = true;
+    } else if (typeof k === "string" && k.startsWith("mid:") && v) {
+      try {
+        await applySingleAssetBytes(v.name || k.slice(4), v.bytes || v, { persist: false });
+        restoredAny = true;
+      } catch (_) {}
     }
   }
   if (cached.has("levelset") && cached.get("levelset")) {
@@ -860,9 +985,7 @@ async function restoreCachedOrLocalWin95Assets() {
     } catch (_) {}
   }
 
-  // 2. On local dev server (127.0.0.1 / localhost), quietly inspect ./local-win95/ directory listing (200 OK, zero 404s!)
-  const isLocalDev =
-    location.hostname === "127.0.0.1" || location.hostname === "localhost";
+  const isLocalDev = location.hostname === "127.0.0.1" || location.hostname === "localhost";
   if (!restoredAny && isLocalDev) {
     try {
       const dirResp = await fetch("./local-win95/");
@@ -871,7 +994,7 @@ async function restoreCachedOrLocalWin95Assets() {
         const doc = new DOMParser().parseFromString(html, "text/html");
         const hrefs = [...doc.querySelectorAll("a[href]")]
           .map((a) => decodeURIComponent(a.getAttribute("href") || ""))
-          .filter((h) => /\.(dat|ccl|tws|exe|bmp|wav)$/i.test(h) && !h.includes("/"));
+          .filter((h) => /\.(dat|ccl|tws|mid|midi|exe|bmp|wav)$/i.test(h) && !h.includes("/"));
 
         const rank = (n) => (/\.(tws)$/i.test(n) ? 2 : /\.(dat|ccl)$/i.test(n) ? 1 : 0);
         hrefs.sort((a, b) => rank(a) - rank(b));
@@ -886,14 +1009,33 @@ async function restoreCachedOrLocalWin95Assets() {
     } catch (_) {}
   }
 
+  try {
+    if (localStorage.getItem("bits-battle-midi-on") === "1") {
+      midiPlayer.setEnabled(true);
+    }
+  } catch (_) {}
+
+  syncMidiUI();
   updateAssetStatusUI();
 }
 
+function setMidiEnabled(flag) {
+  unlockAllAudio();
+  midiPlayer.setEnabled(flag);
+  try {
+    localStorage.setItem("bits-battle-midi-on", midiPlayer.enabled ? "1" : "0");
+  } catch (_) {}
+  const tr = midiPlayer.getCurrentTrack();
+  announceStatus(midiPlayer.enabled ? `MIDI music playing: ${tr ? tr.name : ""}` : "MIDI music muted");
+}
+
 // ============================================================================
-// Ergonomic Mobile Touch D-Pad + Continuous Held-Direction Polling
+// Unified Anti-Bounce Input Arbiter (Touch D-Pad + Keyboard + Bluetooth Gamepad)
 // ============================================================================
 let activeDpadDir = null;
-const heldKeyOrder = []; // stack of currently held directional codes (0..3)
+const heldKeyOrder = []; // [{ code, dir }]
+let gamepadPrimaryDir = null;
+let gamepadSecondaryDir = null;
 
 function syncEngineHeldDir() {
   if (!engine) return;
@@ -903,26 +1045,40 @@ function syncEngineHeldDir() {
   }
   if (activeDpadDir !== null) {
     engine.set_held_dirs(activeDpadDir, -1, cameraRelative);
-  } else if (heldKeyOrder.length > 0) {
-    // Atari Lynx prioritizes the first-held direction as primary, and a perpendicular second key as subordinate (Block Slapping!)
-    const primary = heldKeyOrder[0].dir;
-    let secondary = -1;
-    for (let i = heldKeyOrder.length - 1; i >= 1; i--) {
-      const cand = heldKeyOrder[i].dir;
-      if (cand !== primary && (cand + primary) % 2 !== 0) {
-        secondary = cand;
-        break;
-      }
-    }
-    engine.set_held_dirs(primary, secondary, cameraRelative);
-  } else {
-    engine.set_held_dirs(-1, -1, cameraRelative);
+    return;
   }
+  if (gamepadPrimaryDir !== null) {
+    const sec = gamepadSecondaryDir !== null ? gamepadSecondaryDir : -1;
+    engine.set_held_dirs(gamepadPrimaryDir, sec, cameraRelative);
+    return;
+  }
+  if (heldKeyOrder.length > 0) {
+    const isLynx = engine.get_ruleset() === 1;
+    if (isLynx) {
+      // Atari Lynx: first-held key is primary walk axis; newest perpendicular key is subordinate block-slap!
+      const primary = heldKeyOrder[0].dir;
+      let secondary = -1;
+      for (let i = heldKeyOrder.length - 1; i >= 1; i--) {
+        const cand = heldKeyOrder[i].dir;
+        if (cand !== primary && (cand + primary) % 2 !== 0) {
+          secondary = cand;
+          break;
+        }
+      }
+      engine.set_held_dirs(primary, secondary, cameraRelative);
+    } else {
+      // Win95 MS: newest-held key wins cleanly so rolling fingers around corners never overshoots!
+      const newest = heldKeyOrder[heldKeyOrder.length - 1].dir;
+      engine.set_held_dirs(newest, -1, cameraRelative);
+    }
+    return;
+  }
+  engine.set_held_dirs(-1, -1, cameraRelative);
 }
 
 function sendDir(dirCode) {
   if (!engine) return;
-  synth.unlock();
+  unlockAllAudio();
   if (lastStatus !== 0) {
     if (lastStatus === 7) {
       if (!engine.next_level()) engine.load_level(0);
@@ -965,6 +1121,8 @@ function wireDpad() {
     return btn ? Number(btn.dataset.dir) : null;
   };
 
+  cluster.addEventListener("contextmenu", (e) => e.preventDefault());
+
   cluster.addEventListener("pointerdown", (e) => {
     const dir = resolvePadFromPoint(e.clientX, e.clientY);
     if (dir === null) return;
@@ -993,6 +1151,242 @@ function wireDpad() {
 }
 
 // ============================================================================
+// W3C Gamepad API: Bluetooth & USB Controller Support (Xbox / PS / Switch / 8BitDo)
+// ============================================================================
+const STICK_ENGAGE = 0.48;
+const STICK_RELEASE = 0.30;
+let connectedGamepadName = "";
+let stickLatchedX = 0; // -1, 0, +1
+let stickLatchedY = 0; // -1, 0, +1
+const prevGamepadButtons = new Array(18).fill(false);
+let syntheticGamepadOverride = null; // Optional deterministic QA test injection
+
+function cleanControllerName(rawId) {
+  if (!rawId) return "Controller";
+  return rawId.replace(/\s*\([^)]*Vendor[^)]*\)\s*/gi, "").trim().slice(0, 34) || "Controller";
+}
+
+function updateGamepadBadgeUI(name) {
+  const clean = name ? cleanControllerName(name) : "";
+  if (clean === connectedGamepadName) return;
+  connectedGamepadName = clean;
+
+  const connected = Boolean(clean);
+  const badgeBtn = document.getElementById("gamepadBadgeBtn");
+  const badgeLbl = document.getElementById("gamepadBadgeLabel");
+  const menuBox = document.getElementById("menuGamepadStatus");
+  const fxCard = document.getElementById("fxGamepadCard");
+  const fxTitle = document.getElementById("fxGamepadTitle");
+
+  badgeBtn.dataset.connected = String(connected);
+  appMenuBtn.dataset.padConnected = String(connected);
+
+  if (connected) {
+    badgeLbl.textContent = clean.length > 12 ? clean.split(" ")[0] : clean;
+    badgeBtn.title = `Connected: ${clean}`;
+    menuBox.dataset.connected = "true";
+    menuBox.textContent = `🎮 Connected: ${clean}`;
+    fxCard.dataset.connected = "true";
+    fxTitle.textContent = `🎮 Connected: ${clean}`;
+    announceStatus(`Controller connected: ${clean}`);
+  } else {
+    badgeLbl.textContent = "Pad";
+    badgeBtn.title = "No controller detected — press any button on a paired Bluetooth or USB controller";
+    menuBox.dataset.connected = "false";
+    menuBox.textContent = "🎮 Bluetooth / USB Controller: Press any button to pair";
+    fxCard.dataset.connected = "false";
+    fxTitle.textContent = "🎮 Bluetooth / USB Controller: Standby";
+  }
+}
+
+function readActiveGamepad() {
+  if (syntheticGamepadOverride) return syntheticGamepadOverride;
+  if (typeof navigator.getGamepads !== "function") return null;
+  const pads = navigator.getGamepads();
+  if (!pads) return null;
+  for (const gp of pads) {
+    if (gp && gp.connected) return gp;
+  }
+  return null;
+}
+
+function pollGamepad(dt) {
+  const gp = readActiveGamepad();
+  if (!gp) {
+    if (connectedGamepadName) updateGamepadBadgeUI("");
+    if (gamepadPrimaryDir !== null || gamepadSecondaryDir !== null) {
+      gamepadPrimaryDir = null;
+      gamepadSecondaryDir = null;
+      setDpadVisual(activeDpadDir);
+      syncEngineHeldDir();
+    }
+    return;
+  }
+
+  updateGamepadBadgeUI(gp.id || "Bluetooth Controller");
+
+  const btnPressed = (idx) => {
+    const b = gp.buttons && gp.buttons[idx];
+    if (!b) return false;
+    return typeof b === "object" ? Boolean(b.pressed || b.value > 0.55) : Boolean(b);
+  };
+  const btnValue = (idx) => {
+    const b = gp.buttons && gp.buttons[idx];
+    if (!b) return 0;
+    return typeof b === "object" ? Number(b.value || (b.pressed ? 1 : 0)) : Number(b);
+  };
+  const justPressed = (idx) => btnPressed(idx) && !prevGamepadButtons[idx];
+
+  const modalOpen = levelsDialog.open || fxDialog.open;
+
+  // Edge-triggered controller face / shoulder / menu buttons
+  if (justPressed(9)) {
+    // Start / Options: Toggle Levels dialog
+    unlockAllAudio();
+    if (levelsDialog.open) levelsDialog.close();
+    else {
+      if (fxDialog.open) fxDialog.close();
+      openLevelsModal();
+    }
+  } else if (justPressed(1) && (modalOpen || appMenuPopover.matches(":popover-open"))) {
+    // B / Circle closes open dialog or quick popover
+    if (levelsDialog.open) levelsDialog.close();
+    else if (fxDialog.open) fxDialog.close();
+    else if (appMenuPopover.matches(":popover-open")) appMenuPopover.hidePopover();
+  } else if (!modalOpen) {
+    if (justPressed(0)) {
+      // A / Cross: Confirm outcome or dismiss Win95 placard
+      unlockAllAudio();
+      if (lastStatus !== 0) {
+        document.getElementById("outcomePrimaryBtn").click();
+      } else {
+        engine?.dismiss_placard();
+        lastHudJson = "";
+      }
+    } else if (justPressed(1) && lastStatus !== 0) {
+      // B / Circle on outcome card: Retry level
+      engine?.restart_level();
+      hideOutcome();
+    } else if (justPressed(3)) {
+      // Y / Triangle: Quick Restart
+      unlockAllAudio();
+      engine?.restart_level();
+      hideOutcome();
+    } else if (justPressed(2)) {
+      // X / Square: Cycle 3D Camera (in 3D) or toggle Ruleset (in Classic)
+      unlockAllAudio();
+      if (engine && engine.get_edition() === 0) {
+        setCameraModeUI((engine.get_camera_mode() + 1) % 4);
+      } else if (engine) {
+        setRulesetUI(engine.get_ruleset() === 0 ? 1 : 0);
+      }
+    } else if (justPressed(4)) {
+      // L1 / LB: Prev Level
+      if (engine?.prev_level()) hideOutcome();
+    } else if (justPressed(5)) {
+      // R1 / RB: Next Level
+      if (engine?.next_level()) hideOutcome();
+    } else if (justPressed(8)) {
+      // Select / Back / Share: Cycle Edition (3D -> Win95 -> Amiga)
+      if (engine) setEditionUI((engine.get_edition() + 1) % 3);
+    }
+
+    // Continuous 3D Right-Stick Orbit & L2/R2 Trigger Zoom
+    if (engine && engine.get_edition() === 0) {
+      const rx = (gp.axes && gp.axes[2]) || 0;
+      const ry = (gp.axes && gp.axes[3]) || 0;
+      if (Math.hypot(rx, ry) > 0.18) {
+        engine.orbit_camera(-rx * dt * 2.3, ry * dt * 1.6);
+      }
+      const l2 = btnValue(6);
+      const r2 = btnValue(7);
+      if (l2 > 0.15) engine.zoom_camera(1 + l2 * dt * 0.95);
+      if (r2 > 0.15) engine.zoom_camera(1 - r2 * dt * 0.78);
+    }
+
+    // D-Pad (12=Up->0, 14=Left->1, 13=Down->2, 15=Right->3) + Hysteresis Left Stick (axes[0..1])
+    const lx = (gp.axes && gp.axes[0]) || 0;
+    const ly = (gp.axes && gp.axes[1]) || 0;
+
+    if (stickLatchedX === 0) {
+      if (lx >= STICK_ENGAGE) stickLatchedX = 1;
+      else if (lx <= -STICK_ENGAGE) stickLatchedX = -1;
+    } else if (Math.abs(lx) < STICK_RELEASE) {
+      stickLatchedX = 0;
+    }
+
+    if (stickLatchedY === 0) {
+      if (ly >= STICK_ENGAGE) stickLatchedY = 1;
+      else if (ly <= -STICK_ENGAGE) stickLatchedY = -1;
+    } else if (Math.abs(ly) < STICK_RELEASE) {
+      stickLatchedY = 0;
+    }
+
+    const activeDirs = [];
+    if (btnPressed(12)) activeDirs.push(0);
+    if (btnPressed(14)) activeDirs.push(1);
+    if (btnPressed(13)) activeDirs.push(2);
+    if (btnPressed(15)) activeDirs.push(3);
+
+    if (activeDirs.length === 0) {
+      // Order dominant stick axis first so primary walk vs Lynx perpendicular slap is intuitive
+      const horizDir = stickLatchedX > 0 ? 3 : stickLatchedX < 0 ? 1 : null;
+      const vertDir = stickLatchedY > 0 ? 2 : stickLatchedY < 0 ? 0 : null;
+      if (horizDir !== null && vertDir !== null) {
+        if (Math.abs(lx) >= Math.abs(ly)) activeDirs.push(horizDir, vertDir);
+        else activeDirs.push(vertDir, horizDir);
+      } else if (horizDir !== null) {
+        activeDirs.push(horizDir);
+      } else if (vertDir !== null) {
+        activeDirs.push(vertDir);
+      }
+    }
+
+    let nextPrimary = activeDirs.length > 0 ? activeDirs[0] : null;
+    let nextSecondary = null;
+
+    // Preserve already-held primary when rolling into a second perpendicular direction (Lynx Block Slap!)
+    if (
+      gamepadPrimaryDir !== null &&
+      activeDirs.includes(gamepadPrimaryDir) &&
+      engine?.get_ruleset() === 1
+    ) {
+      nextPrimary = gamepadPrimaryDir;
+      const perp = activeDirs.find((d) => d !== nextPrimary && (d + nextPrimary) % 2 !== 0);
+      nextSecondary = perp ?? null;
+    } else if (nextPrimary !== null && activeDirs.length > 1) {
+      const perp = activeDirs.find((d) => d !== nextPrimary && (d + nextPrimary) % 2 !== 0);
+      nextSecondary = perp ?? null;
+    }
+
+    if (nextPrimary !== gamepadPrimaryDir || nextSecondary !== gamepadSecondaryDir) {
+      const prevPrimary = gamepadPrimaryDir;
+      gamepadPrimaryDir = nextPrimary;
+      gamepadSecondaryDir = nextSecondary;
+      if (activeDpadDir === null) {
+        setDpadVisual(gamepadPrimaryDir);
+      }
+      if (nextPrimary !== null && nextPrimary !== prevPrimary) {
+        sendDir(nextPrimary);
+      }
+      syncEngineHeldDir();
+    }
+  }
+
+  for (let i = 0; i < prevGamepadButtons.length; i++) {
+    prevGamepadButtons[i] = btnPressed(i);
+  }
+}
+
+window.addEventListener("gamepadconnected", (e) => {
+  if (e.gamepad) updateGamepadBadgeUI(e.gamepad.id);
+});
+window.addEventListener("gamepaddisconnected", () => {
+  const still = readActiveGamepad();
+  updateGamepadBadgeUI(still ? still.id : "");
+});
+
+// ============================================================================
 // Canvas Gestures: Tap-to-Walk (3D, Win95 & Amiga!), Swipe, Pinch & 3D Orbit
 // ============================================================================
 function wireCanvasGestures() {
@@ -1010,7 +1404,7 @@ function wireCanvasGestures() {
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
   canvas.addEventListener("pointerdown", (e) => {
-    synth.unlock();
+    unlockAllAudio();
     canvas.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -1106,22 +1500,75 @@ function wireCanvasGestures() {
 }
 
 // ============================================================================
-// Keyboard, Edition/Ruleset Switchers, Classic Menu & Drag-and-Drop
+// Keyboard, MD3 Top App Bar, Popover Menu, MIDI Controls & Drag-and-Drop
 // ============================================================================
+function openLevelsModal() {
+  if (appMenuPopover.matches(":popover-open")) appMenuPopover.hidePopover();
+  engine?.set_paused(true);
+  heldKeyOrder.length = 0;
+  syncEngineHeldDir();
+  refreshLevelsModal();
+  levelsDialog.showModal();
+}
+
+function openFxModal() {
+  if (appMenuPopover.matches(":popover-open")) appMenuPopover.hidePopover();
+  engine?.set_paused(true);
+  heldKeyOrder.length = 0;
+  syncEngineHeldDir();
+  fxDialog.showModal();
+}
+
 function wireKeyboardAndUI() {
+  wireToolbarFocusgroupFallback(document.getElementById("topAppBar"));
+
+  // Sync aria-expanded + viewport coordinate fallback for #appMenuPopover
+  appMenuPopover.addEventListener("toggle", ({ newState }) => {
+    const isOpen = newState === "open";
+    appMenuBtn.setAttribute("aria-expanded", String(isOpen));
+    if (isOpen && !CSS.supports("position-area", "block-end")) {
+      const t = appMenuBtn.getBoundingClientRect();
+      const m = appMenuPopover.getBoundingClientRect();
+      const below = t.bottom + 6 + m.height <= window.innerHeight;
+      appMenuPopover.style.top = `${Math.max(6, below ? t.bottom + 6 : t.top - m.height - 6)}px`;
+      appMenuPopover.style.left = `${Math.max(8, Math.min(t.right - m.width, window.innerWidth - m.width - 8))}px`;
+    }
+  });
+
+  // Release button focus on pointer click inside #topAppBar (except popover trigger) so arrow keys immediately control Bit!
+  document.getElementById("topAppBar").addEventListener("click", (e) => {
+    if (e.detail > 0) {
+      const btn = e.target && e.target.closest && e.target.closest("button");
+      if (btn && btn.id !== "appMenuBtn" && !btn.closest("#appMenuPopover")) {
+        btn.blur();
+      }
+    }
+  });
+
   window.addEventListener("keydown", (e) => {
     if (levelsDialog.open || fxDialog.open) return;
-    if (e.target && ["INPUT", "TEXTAREA"].includes(e.target.tagName)) return;
+    if (e.target && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
+    // Only reserve Left/Right/Home/End for toolbar roving when a toolbar button has keyboard :focus-visible
+    const keyboardInToolbar =
+      e.target &&
+      e.target.closest &&
+      e.target.closest("#topAppBar") &&
+      !e.target.closest("#appMenuPopover") &&
+      e.target.matches &&
+      e.target.matches(":focus-visible");
 
     const key = e.key;
     let dir = null;
-    if (key === "ArrowUp" || key === "w" || key === "W") dir = 0;
-    else if (key === "ArrowLeft" || key === "a" || key === "A") dir = 1;
-    else if (key === "ArrowDown" || key === "s" || key === "S") dir = 2;
-    else if (key === "ArrowRight" || key === "d" || key === "D") dir = 3;
+    if (!(keyboardInToolbar && (key === "ArrowLeft" || key === "ArrowRight"))) {
+      if (key === "ArrowUp" || key === "w" || key === "W") dir = 0;
+      else if (key === "ArrowLeft" || key === "a" || key === "A") dir = 1;
+      else if (key === "ArrowDown" || key === "s" || key === "S") dir = 2;
+      else if (key === "ArrowRight" || key === "d" || key === "D") dir = 3;
+    }
 
     if (dir !== null) {
       e.preventDefault();
+      if (e.repeat) return; // OS key-repeat never re-fires discrete press_dir!
       const code = e.code || key;
       if (!heldKeyOrder.some((k) => k.code === code)) {
         heldKeyOrder.push({ code, dir });
@@ -1130,6 +1577,8 @@ function wireKeyboardAndUI() {
       }
       return;
     }
+
+    if (e.repeat) return;
 
     if (key === "r" || key === "R") {
       engine?.restart_level();
@@ -1144,7 +1593,12 @@ function wireKeyboardAndUI() {
       setCameraModeUI(Number(key) - 1);
     } else if (key === "m" || key === "M") {
       toggleSound();
-    } else if ((key === "Enter" || key === " ") && lastStatus !== 0) {
+    } else if (key === "b" || key === "B") {
+      setMidiEnabled(!midiPlayer.enabled);
+    } else if (key === "n" || key === "N") {
+      unlockAllAudio();
+      midiPlayer.nextTrack();
+    } else if ((key === "Enter" || key === " ") && lastStatus !== 0 && !keyboardInToolbar) {
       e.preventDefault();
       document.getElementById("outcomePrimaryBtn").click();
     }
@@ -1164,74 +1618,92 @@ function wireKeyboardAndUI() {
     stopDpadHold();
   });
 
-  // Edition & Ruleset Switcher pills
-  for (const btn of document.querySelectorAll(".edition-pill[data-edition-btn]")) {
+  // MD3 Edition Segmented Button
+  for (const btn of document.querySelectorAll("[data-edition-btn]")) {
     btn.addEventListener("click", () => setEditionUI(Number(btn.dataset.editionBtn)));
   }
 
+  // Ruleset chip & popover segmented buttons
   document.getElementById("rulesetToggleBtn").addEventListener("click", () => {
     if (!engine) return;
     setRulesetUI(engine.get_ruleset() === 0 ? 1 : 0);
   });
-
-  const openLevels = () => {
-    engine?.set_paused(true);
-    heldKeyOrder.length = 0;
-    syncEngineHeldDir();
-    refreshLevelsModal();
-    levelsDialog.showModal();
-  };
-
-  const openFx = () => {
-    engine?.set_paused(true);
-    heldKeyOrder.length = 0;
-    syncEngineHeldDir();
-    fxDialog.showModal();
-  };
+  for (const btn of document.querySelectorAll("[data-ruleset-opt]")) {
+    btn.addEventListener("click", () => setRulesetUI(Number(btn.dataset.rulesetOpt)));
+  }
 
   const toggleSound = () => {
     synth.enabled = !synth.enabled;
     if (synth.enabled) synth.unlock();
     const icon = synth.enabled ? "🔊" : "🔇";
     document.getElementById("soundBtn").setAttribute("aria-pressed", String(synth.enabled));
+    document.getElementById("menuSfxToggleBtn").setAttribute("aria-pressed", String(synth.enabled));
     document.getElementById("soundIcon").textContent = icon;
     document.getElementById("classicSoundBtn").textContent = icon;
   };
 
-  document.getElementById("quickImportBtn").addEventListener("click", openLevels);
-  document.getElementById("openLevelsBtn").addEventListener("click", openLevels);
-  document.getElementById("classicLevelsMenuBtn").addEventListener("click", openLevels);
-  document.getElementById("classicImportMenuBtn").addEventListener("click", () => {
-    document.getElementById("datFileInput").click();
-  });
+  const toggleMusic = () => setMidiEnabled(!midiPlayer.enabled);
 
-  document.getElementById("restartBtn").addEventListener("click", () => {
-    engine?.restart_level();
-    hideOutcome();
+  document.getElementById("musicBtn").addEventListener("click", toggleMusic);
+  document.getElementById("menuMusicToggleBtn").addEventListener("click", toggleMusic);
+  document.getElementById("classicMusicBtn").addEventListener("click", toggleMusic);
+
+  document.getElementById("midiNextTrackBtn").addEventListener("click", () => {
+    unlockAllAudio();
+    midiPlayer.nextTrack();
+    if (!midiPlayer.enabled) setMidiEnabled(true);
   });
-  document.getElementById("classicRestartMenuBtn").addEventListener("click", () => {
-    engine?.restart_level();
-    hideOutcome();
-  });
-  document.getElementById("classicPrevMenuBtn").addEventListener("click", () => {
-    if (engine?.prev_level()) hideOutcome();
-  });
-  document.getElementById("classicNextMenuBtn").addEventListener("click", () => {
-    if (engine?.next_level()) hideOutcome();
+  document.getElementById("midiTrackSelect").addEventListener("change", (e) => {
+    unlockAllAudio();
+    midiPlayer.selectTrack(Number(e.target.value) || 0, { autoplay: midiPlayer.enabled });
   });
 
   document.getElementById("soundBtn").addEventListener("click", toggleSound);
+  document.getElementById("menuSfxToggleBtn").addEventListener("click", toggleSound);
   document.getElementById("classicSoundBtn").addEventListener("click", toggleSound);
 
-  document.getElementById("openFxBtn").addEventListener("click", openFx);
-  document.getElementById("classicSettingsBtn").addEventListener("click", openFx);
+  document.getElementById("openLevelsBtn").addEventListener("click", openLevelsModal);
+  document.getElementById("menuLevelsBtn").addEventListener("click", openLevelsModal);
+  document.getElementById("classicLevelsMenuBtn").addEventListener("click", openLevelsModal);
 
-  document.getElementById("camCycleBtn").addEventListener("click", () => {
+  const triggerFilePicker = () => {
+    if (appMenuPopover.matches(":popover-open")) appMenuPopover.hidePopover();
+    document.getElementById("datFileInput").click();
+  };
+  document.getElementById("quickImportBtn").addEventListener("click", triggerFilePicker);
+  document.getElementById("classicImportMenuBtn").addEventListener("click", triggerFilePicker);
+
+  document.getElementById("gamepadBadgeBtn").addEventListener("click", openFxModal);
+  document.getElementById("openFxBtn").addEventListener("click", openFxModal);
+  document.getElementById("classicSettingsBtn").addEventListener("click", openFxModal);
+
+  const doRestart = () => {
+    engine?.restart_level();
+    hideOutcome();
+    announceStatus("Level restarted");
+  };
+  document.getElementById("restartBtn").addEventListener("click", doRestart);
+  document.getElementById("classicRestartMenuBtn").addEventListener("click", doRestart);
+
+  const doPrev = () => {
+    if (engine?.prev_level()) hideOutcome();
+  };
+  const doNext = () => {
+    if (engine?.next_level()) hideOutcome();
+  };
+  document.getElementById("prevLevelBarBtn").addEventListener("click", doPrev);
+  document.getElementById("nextLevelBarBtn").addEventListener("click", doNext);
+  document.getElementById("menuPrevBtn").addEventListener("click", doPrev);
+  document.getElementById("menuNextBtn").addEventListener("click", doNext);
+  document.getElementById("classicPrevMenuBtn").addEventListener("click", doPrev);
+  document.getElementById("classicNextMenuBtn").addEventListener("click", doNext);
+
+  document.getElementById("menuCamCycleBtn").addEventListener("click", () => {
     if (!engine) return;
     setCameraModeUI((engine.get_camera_mode() + 1) % 4);
   });
 
-  for (const btn of document.querySelectorAll(".cam-pill[data-cam]")) {
+  for (const btn of document.querySelectorAll("[data-cam]")) {
     btn.addEventListener("click", () => setCameraModeUI(Number(btn.dataset.cam)));
   }
 
@@ -1313,7 +1785,7 @@ function wireKeyboardAndUI() {
   document.getElementById("zoomOutBtn").addEventListener("click", () => engine?.zoom_camera(1.18));
   document.getElementById("resetCamBtn").addEventListener("click", () => engine?.reset_camera_view());
 
-  // Multi-file Win95 Importer (<input type="file" multiple>)
+  // Multi-file Importer (<input type="file" multiple>)
   document.getElementById("datFileInput").addEventListener("change", (e) => {
     if (e.target.files && e.target.files.length > 0) {
       importWin95FileList(e.target.files);
@@ -1335,6 +1807,7 @@ function wireKeyboardAndUI() {
     engine?.load_builtin_showcase();
     authenticDigitsSheetCanvas = null;
     synth.clearWavs();
+    midiPlayer.clearUserTracks();
     hasAuthenticDat = false;
     hasAuthenticExe = false;
     setEditionUI(engine?.get_edition() ?? 0);
@@ -1459,6 +1932,7 @@ async function boot() {
       lastPixelW || canvas.width,
       lastPixelH || canvas.height
     );
+    syncMidiUI();
     await restoreCachedOrLocalWin95Assets();
     bootOverlay.hidden = true;
 
@@ -1484,6 +1958,24 @@ async function boot() {
         if (d === null || d < 0) stopDpadHold();
         else startDpadHold(d);
       },
+      getMidiState: () => ({
+        enabled: midiPlayer.enabled,
+        playing: midiPlayer.playing,
+        trackIndex: midiPlayer.currentTrackIndex,
+        trackName: midiPlayer.getCurrentTrack()?.name || "",
+        trackCount: midiPlayer.tracks.length,
+      }),
+      toggleMidi: () => {
+        setMidiEnabled(!midiPlayer.enabled);
+        return midiPlayer.enabled;
+      },
+      nextMidiTrack: () => {
+        midiPlayer.nextTrack();
+        return midiPlayer.getCurrentTrack()?.name || "";
+      },
+      setSyntheticGamepad: (pad) => {
+        syntheticGamepadOverride = pad;
+      },
     };
 
     let lastTime = performance.now();
@@ -1499,6 +1991,7 @@ async function boot() {
         fpsAccum = 0;
       }
 
+      pollGamepad(dt);
       engine.tick_and_render(dt);
 
       const sfx = engine.drain_sfx();
