@@ -4,7 +4,15 @@ pub const BOARD_SIZE: usize = 32;
 pub const BOARD_CELLS: usize = BOARD_SIZE * BOARD_SIZE;
 
 pub const MAGIC_MSCC: u32 = 0x0002_AAAC;
-pub const MAGIC_LYNX_CCL: u32 = 0x0102_AAAC;
+pub const MAGIC_MSCC_NOPW: u32 = 0x0102_AAAC;
+pub const MAGIC_LYNX: u32 = 0x0003_AAAC;
+pub const MAGIC_LYNX_NOPW: u32 = 0x0103_AAAC;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackRuleset {
+    Ms,
+    Lynx,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrapConnection {
@@ -152,13 +160,26 @@ fn decode_c_string(raw: &[u8], xor_mask: u8) -> String {
 }
 
 impl LevelSet {
+    /// Returns the ruleset indicated by the `.DAT` / `.CCL` magic header
+    /// (`0x0002AAAC` / `0x0102AAAC` = MS, `0x0003AAAC` / `0x0103AAAC` = Atari Lynx).
+    pub fn preferred_ruleset(&self) -> PackRuleset {
+        if (self.magic & 0x00FF_FFFF) == 0x0003_AAAC {
+            PackRuleset::Lynx
+        } else {
+            PackRuleset::Ms
+        }
+    }
+
     /// Parse a full `CHIPS.DAT` or `.CCL` file (`seg4.asm:ReadLevelData` + `DecodeLevelFields`).
     pub fn from_bytes(name: impl Into<String>, bytes: &[u8]) -> Result<Self, String> {
         let mut off = 0usize;
         let magic = read_u32_le(bytes, &mut off)?;
-        if magic != MAGIC_MSCC && magic != MAGIC_LYNX_CCL {
+        if !matches!(
+            magic,
+            MAGIC_MSCC | MAGIC_MSCC_NOPW | MAGIC_LYNX | MAGIC_LYNX_NOPW
+        ) {
             return Err(format!(
-                "Invalid CHIPS.DAT / CCL signature 0x{magic:08X} (expected 0x0002AAAC or 0x0102AAAC)"
+                "Invalid CHIPS.DAT / CCL signature 0x{magic:08X} (expected 0x0002AAAC MS or 0x0003AAAC Lynx)"
             ));
         }
         let num_levels = read_u16_le(bytes, &mut off)? as usize;
@@ -311,10 +332,18 @@ impl LevelSet {
         })
     }
 
-    /// Encode a `LevelSet` into a valid MSCC `.CCL` / `CHIPS.DAT` binary file.
+    /// Encode a `LevelSet` into a valid `.CCL` / `CHIPS.DAT` binary file, preserving its MS or Lynx magic signature.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&MAGIC_MSCC.to_le_bytes());
+        let magic = if matches!(
+            self.magic,
+            MAGIC_MSCC | MAGIC_MSCC_NOPW | MAGIC_LYNX | MAGIC_LYNX_NOPW
+        ) {
+            self.magic
+        } else {
+            MAGIC_MSCC
+        };
+        out.extend_from_slice(&magic.to_le_bytes());
         out.extend_from_slice(&(self.levels.len() as u16).to_le_bytes());
 
         for (i, lvl) in self.levels.iter().enumerate() {

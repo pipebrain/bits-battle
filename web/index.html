@@ -23,11 +23,11 @@
         </div>
 
         <div class="edition-right">
-          <button type="button" class="ruleset-pill" id="rulesetToggleBtn" title="Toggle simulation ruleset between strict Windows 95 CHIPS.EXE (110ms) and Amiga / Lynx (100ms)">
+          <button type="button" class="ruleset-pill" id="rulesetToggleBtn" title="Toggle simulation ruleset between strict Windows 95 CHIPS.EXE (110ms) and 4-Subtick Atari Lynx / Amiga (50ms)">
             Rules: <strong id="rulesetLabel">Win95 MS</strong>
           </button>
-          <button type="button" class="ruleset-pill import-pill" id="quickImportBtn" title="Load original Win95 CHIPS.DAT, CHIPS.EXE, and .WAV files">
-            📂 <span id="assetBadgeText">Win95 Files</span>
+          <button type="button" class="ruleset-pill import-pill" id="quickImportBtn" title="Load Win95 CHIPS.DAT, CHIPS.EXE, .WAV, community .CCL, or .TWS solution replays">
+            📂 <span id="assetBadgeText">Pack / .TWS</span>
           </button>
         </div>
       </nav>
@@ -201,6 +201,14 @@
       </div>
     </section>
 
+    <!-- Live .TWS Replay Transport Pill (shown only while watching a .TWS replay) -->
+    <section class="replay-bar" id="replayBar" hidden aria-live="polite">
+      <span class="replay-dot" aria-hidden="true">●</span>
+      <span class="replay-text" id="replayProgressText">REPLAY · 0 / 0</span>
+      <button type="button" class="replay-btn" id="replaySpeedBtn" title="Cycle replay speed (1x / 2x / 4x)">1×</button>
+      <button type="button" class="replay-btn replay-stop" id="replayStopBtn" title="Stop replay and play manually">■ Stop</button>
+    </section>
+
     <!-- Live Hint Toast (used in 3D WebGPU mode) -->
     <section class="hint-banner" id="hintBanner" hidden aria-live="polite">
       <strong class="hint-tag">HINT</strong>
@@ -214,6 +222,7 @@
       <p class="outcome-score" id="outcomeScoreLine" hidden></p>
       <div class="outcome-actions">
         <button type="button" class="primary-btn" id="outcomePrimaryBtn">Next Level</button>
+        <button type="button" class="ghost-btn" id="outcomeReplayBtn" hidden>▶ Watch Replay</button>
         <button type="button" class="ghost-btn" id="outcomeRetryBtn">Play Again</button>
         <button type="button" class="ghost-btn" id="outcomeSkipBtn" hidden>Skip Level (Melinda) ▶</button>
       </div>
@@ -250,7 +259,7 @@
   <!-- Native Modal Dialog: Levels & Local Win95 Game Copy Importer -->
   <dialog id="levelsDialog" closedby="any" aria-labelledby="levelsDialogTitle">
     <div class="dialog-header">
-      <h1 id="levelsDialogTitle">Levels &amp; Win95 / .CCL Assets</h1>
+      <h1 id="levelsDialogTitle">Levels, Win95 Assets &amp; .TWS Replays</h1>
       <form method="dialog">
         <button value="close" class="icon-btn" aria-label="Close levels dialog" autofocus>✕</button>
       </form>
@@ -258,16 +267,18 @@
 
     <div class="dialog-section">
       <p class="dialog-sub">
-        Select or drag-and-drop your original Windows 95 files (<code>CHIPS.DAT</code>, <code>CHIPS.EXE</code>, <code>OBJ32_4.BMP</code>, and <code>*.WAV</code> sounds) at once! Files stay <strong>100% local in your browser</strong> (cached in IndexedDB, never uploaded).
+        Import or drag-and-drop your Windows 95 files (<code>CHIPS.DAT</code>, <code>CHIPS.EXE</code>, <code>*.WAV</code>), community MS/Lynx packs (<code>.CCL</code> / <code>0x0003AAAC</code>), and Tile World solution replays (<code>.TWS</code>). Everything runs <strong>100% locally</strong> in Rust WebAssembly.
       </p>
       <div class="file-row">
         <label class="primary-btn file-label">
-          <span>💿 Import Win95 Files (.DAT / .EXE / .WAV)</span>
-          <input type="file" id="datFileInput" multiple accept=".dat,.ccl,.exe,.bmp,.wav,.DAT,.CCL,.EXE,.BMP,.WAV" hidden />
+          <span>💿 Import .DAT / .CCL / .TWS / .EXE / .WAV</span>
+          <input type="file" id="datFileInput" multiple accept=".dat,.ccl,.tws,.exe,.bmp,.wav,.DAT,.CCL,.TWS,.EXE,.BMP,.WAV" hidden />
         </label>
         <button type="button" class="ghost-btn" id="restoreShowcaseBtn">★ Built-in 3D Pack</button>
-        <button type="button" class="ghost-btn" id="clearWin95AssetsBtn" title="Clear cached Win95 graphics and WAVs and return to clean-room assets">↺ Clean-Room Reset</button>
+        <button type="button" class="ghost-btn" id="verifyTwsBtn" title="Headlessly verify all loaded/recorded .TWS solutions against active pack">⚡ Verify .TWS</button>
+        <button type="button" class="ghost-btn" id="exportTwsBtn" title="Download recorded/loaded solutions as a standard Tile World .TWS file">⬇ Export .TWS</button>
         <button type="button" class="ghost-btn" id="exportCclBtn">⬇ Export .CCL</button>
+        <button type="button" class="ghost-btn" id="clearWin95AssetsBtn" title="Clear cached Win95 graphics, WAVs, and solutions">↺ Clean-Room Reset</button>
       </div>
       <p class="asset-status-line" id="win95AssetStatusLine">
         Assets: Clean-Room Built-In (drop CHIPS.DAT / CHIPS.EXE / *.WAV anytime)

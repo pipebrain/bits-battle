@@ -383,7 +383,8 @@ function paintLedCanvas(canvasEl, value, { untimed = false, highlightGreen = fal
 // ============================================================================
 const synth = new MsccSynth();
 const CAM_SHORT_NAMES = ["3D", "2D", "CHS", "1P"];
-const RULESET_NAMES = ["Win95 MS", "Amiga/Lynx"];
+const RULESET_NAMES = ["Win95 MS", "Lynx 4-Tick"];
+const REPLAY_SPEEDS = [1, 2, 4];
 
 const appStage = document.getElementById("appStage");
 const canvas = document.getElementById("gpuCanvas");
@@ -404,6 +405,7 @@ let dragOrbitMode = false;
 let levelListCache = [];
 let hasAuthenticDat = false;
 let hasAuthenticExe = false;
+let currentReplaySpeedIdx = 0;
 
 // FPS counter
 let fpsFrames = 0;
@@ -449,9 +451,9 @@ function updateAssetStatusUI() {
     pill.dataset.authentic = "true";
     badgeText.textContent = "Win95 ✓";
   } else {
-    line.textContent = "Assets: Clean-Room Built-In (drop CHIPS.DAT / CHIPS.EXE / *.WAV anytime)";
+    line.textContent = "Assets: Clean-Room Built-In (drop CHIPS.DAT / CHIPS.EXE / .CCL / .TWS / *.WAV)";
     pill.dataset.authentic = "false";
-    badgeText.textContent = "Win95 Files";
+    badgeText.textContent = "Pack / .TWS";
   }
 }
 
@@ -483,12 +485,19 @@ function setEditionUI(edition) {
   });
 }
 
+function syncRulesetPillFromEngine() {
+  if (!engine) return;
+  const rs = engine.get_ruleset();
+  appStage.dataset.ruleset = String(rs);
+  document.getElementById("rulesetLabel").textContent = RULESET_NAMES[rs] || "Win95 MS";
+}
+
 function setRulesetUI(ruleset) {
   if (!engine) return;
   const rs = Number(ruleset) ? 1 : 0;
   engine.set_ruleset(rs);
-  appStage.dataset.ruleset = String(rs);
-  document.getElementById("rulesetLabel").textContent = RULESET_NAMES[rs];
+  syncRulesetPillFromEngine();
+  hideOutcome();
   lastHudJson = "";
 }
 
@@ -505,8 +514,9 @@ function refreshLevelsModal() {
   if (!engine) return;
   levelListCache = JSON.parse(engine.level_list_json());
   const hud = JSON.parse(engine.hud_state_json());
+  const packType = hud.packRuleset === 1 ? "0x0003AAAC Lynx" : "0x0002AAAC MS";
   document.getElementById("packMetaLabel").textContent =
-    `Active Pack: ${hud.pack} (${levelListCache.length} levels) · Total Score: ${hud.totalScore}`;
+    `Pack: ${hud.pack} (${levelListCache.length} levels · ${packType}) · Solved: ${hud.solvedCount} · Score: ${hud.totalScore}`;
   updateAssetStatusUI();
 
   const container = document.getElementById("levelListContainer");
@@ -519,24 +529,60 @@ function refreshLevelsModal() {
 
     const top = document.createElement("div");
     top.className = "level-card-top";
-    top.textContent = `Level ${lvl.number}${lvl.password ? " · " + lvl.password : ""}`;
+    const topLeft = document.createElement("span");
+    topLeft.textContent = `Level ${lvl.number}${lvl.password ? " · " + lvl.password : ""}`;
+    top.appendChild(topLeft);
+
+    if (lvl.solved) {
+      const badge = document.createElement("span");
+      badge.className = "solved-badge";
+      badge.textContent = `✓ ${(lvl.bestTicks / 20).toFixed(2)}s`;
+      top.appendChild(badge);
+    }
 
     const title = document.createElement("div");
     title.className = "level-card-title";
     title.textContent = lvl.title || `Level ${lvl.number}`;
 
-    const sub = document.createElement("div");
+    const bottomRow = document.createElement("div");
+    bottomRow.className = "level-card-row";
+
+    const sub = document.createElement("span");
     sub.style.fontSize = "0.75rem";
     sub.style.color = "#9db0ce";
     sub.textContent = `◈ ${lvl.chips} chips · ⏱ ${lvl.time === 0 ? "Untimed" : lvl.time + "s"}`;
+    bottomRow.appendChild(sub);
 
-    btn.append(top, title, sub);
+    if (lvl.solved) {
+      const repBtn = document.createElement("span");
+      repBtn.className = "mini-replay-btn";
+      repBtn.textContent = "▶ Replay";
+      repBtn.title = "Watch .TWS solution replay";
+      repBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        startLevelReplay(lvl.index);
+        levelsDialog.close();
+      });
+      bottomRow.appendChild(repBtn);
+    }
+
+    btn.append(top, title, bottomRow);
     btn.addEventListener("click", () => {
       engine.load_level(lvl.index);
       hideOutcome();
       levelsDialog.close();
     });
     container.appendChild(btn);
+  }
+}
+
+function startLevelReplay(levelIndex) {
+  if (!engine) return;
+  const spd = REPLAY_SPEEDS[currentReplaySpeedIdx] || 1;
+  if (engine.start_replay(levelIndex, spd)) {
+    syncRulesetPillFromEngine();
+    hideOutcome();
+    lastHudJson = "";
   }
 }
 
@@ -647,12 +693,25 @@ function updateHud(state) {
     hintBanner.hidden = true;
   }
 
-  // Death / Victory card (with Win95 Score Breakdown & Melinda 10-try Skip Offer)
+  // Live .TWS Replay Transport Bar
+  appStage.dataset.ruleset = String(state.ruleset);
+  document.getElementById("rulesetLabel").textContent = RULESET_NAMES[state.ruleset] || "Win95 MS";
+  const replayBar = document.getElementById("replayBar");
+  if (state.replayActive) {
+    document.getElementById("replayProgressText").textContent =
+      `REPLAY · ${(state.twsTick / 20).toFixed(1)}s / ${(state.replayTotalTicks / 20).toFixed(1)}s`;
+    replayBar.hidden = false;
+  } else {
+    replayBar.hidden = true;
+  }
+
+  // Death / Victory card (with Win95 Score Breakdown, .TWS Replay & Melinda 10-try Skip Offer)
   if (state.status !== lastStatus) {
     lastStatus = state.status;
     const card = document.getElementById("outcomeCard");
     const scoreLine = document.getElementById("outcomeScoreLine");
     const skipBtn = document.getElementById("outcomeSkipBtn");
+    const replayBtn = document.getElementById("outcomeReplayBtn");
 
     if (state.status === 0) {
       card.hidden = true;
@@ -664,7 +723,7 @@ function updateHud(state) {
           ? "Chip's Challenge"
           : "Bit Was Stopped!";
       document.getElementById("outcomeBody").textContent = won
-        ? `Cleared in ${state.steps} steps${state.untimed ? "" : " with " + state.time + "s remaining"}.`
+        ? `Cleared in ${state.steps} steps (${(state.twsTick / 20).toFixed(2)}s)${state.untimed ? "" : " · " + state.time + "s left"}.`
         : state.statusMessage;
 
       if (won) {
@@ -672,9 +731,11 @@ function updateHud(state) {
           `Level Bonus: +${state.levelBonus} · Time Bonus: +${state.timeBonus} · Total: ${state.totalScore}`;
         scoreLine.hidden = false;
         skipBtn.hidden = true;
+        replayBtn.hidden = !state.hasSolution;
       } else {
         scoreLine.hidden = true;
         skipBtn.hidden = !state.melindaOffer;
+        replayBtn.hidden = !state.hasSolution;
       }
 
       const primary = document.getElementById("outcomePrimaryBtn");
@@ -696,8 +757,16 @@ async function applySingleAssetBytes(fileName, bytes, { persist = true } = {}) {
 
   if (lower.endsWith(".dat") || lower.endsWith(".ccl")) {
     engine.load_dat_bytes(fileName, bytes);
+    syncRulesetPillFromEngine();
     hasAuthenticDat = lower === "chips.dat" || hasAuthenticDat;
     if (persist) await idbPut("levelset", { name: fileName, bytes });
+    return true;
+  }
+
+  if (lower.endsWith(".tws")) {
+    engine.load_tws_bytes(bytes);
+    syncRulesetPillFromEngine();
+    if (persist) await idbPut("tws", { name: fileName, bytes });
     return true;
   }
 
@@ -729,12 +798,9 @@ async function importWin95FileList(fileList, { autoSwitchToWin95 = true } = {}) 
   let importedExeOrDat = false;
   const errors = [];
 
-  // Process .EXE / .BMP and .WAV first, then .DAT so level 1 starts cleanly with new visuals/sounds
-  const files = [...fileList].sort((a, b) => {
-    const aDat = /\.(dat|ccl)$/i.test(a.name) ? 1 : 0;
-    const bDat = /\.(dat|ccl)$/i.test(b.name) ? 1 : 0;
-    return aDat - bDat;
-  });
+  // Process .EXE / .BMP / .WAV first, then .DAT / .CCL, then .TWS solutions last!
+  const fileRank = (name) => (/\.(tws)$/i.test(name) ? 2 : /\.(dat|ccl)$/i.test(name) ? 1 : 0);
+  const files = [...fileList].sort((a, b) => fileRank(a.name) - fileRank(b.name));
 
   for (const file of files) {
     try {
@@ -779,8 +845,15 @@ async function restoreCachedOrLocalWin95Assets() {
       restoredAny = true;
     }
   }
-  if (cached.has("levelset")) {
+  if (cached.has("levelset") && cached.get("levelset")) {
     const item = cached.get("levelset");
+    try {
+      await applySingleAssetBytes(item.name, item.bytes, { persist: false });
+      restoredAny = true;
+    } catch (_) {}
+  }
+  if (cached.has("tws") && cached.get("tws")) {
+    const item = cached.get("tws");
     try {
       await applySingleAssetBytes(item.name, item.bytes, { persist: false });
       restoredAny = true;
@@ -798,9 +871,10 @@ async function restoreCachedOrLocalWin95Assets() {
         const doc = new DOMParser().parseFromString(html, "text/html");
         const hrefs = [...doc.querySelectorAll("a[href]")]
           .map((a) => decodeURIComponent(a.getAttribute("href") || ""))
-          .filter((h) => /\.(dat|ccl|exe|bmp|wav)$/i.test(h) && !h.includes("/"));
+          .filter((h) => /\.(dat|ccl|tws|exe|bmp|wav)$/i.test(h) && !h.includes("/"));
 
-        hrefs.sort((a, b) => (/\.(dat|ccl)$/i.test(a) ? 1 : 0) - (/\.(dat|ccl)$/i.test(b) ? 1 : 0));
+        const rank = (n) => (/\.(tws)$/i.test(n) ? 2 : /\.(dat|ccl)$/i.test(n) ? 1 : 0);
+        hrefs.sort((a, b) => rank(a) - rank(b));
         for (const fname of hrefs) {
           const fResp = await fetch(`./local-win95/${encodeURIComponent(fname)}`);
           if (fResp.ok) {
@@ -824,15 +898,25 @@ const heldKeyOrder = []; // stack of currently held directional codes (0..3)
 function syncEngineHeldDir() {
   if (!engine) return;
   if (lastStatus !== 0) {
-    engine.set_held_dir(-1, cameraRelative);
+    engine.set_held_dirs(-1, -1, cameraRelative);
     return;
   }
   if (activeDpadDir !== null) {
-    engine.set_held_dir(activeDpadDir, cameraRelative);
+    engine.set_held_dirs(activeDpadDir, -1, cameraRelative);
   } else if (heldKeyOrder.length > 0) {
-    engine.set_held_dir(heldKeyOrder[heldKeyOrder.length - 1].dir, cameraRelative);
+    // Atari Lynx prioritizes the first-held direction as primary, and a perpendicular second key as subordinate (Block Slapping!)
+    const primary = heldKeyOrder[0].dir;
+    let secondary = -1;
+    for (let i = heldKeyOrder.length - 1; i >= 1; i--) {
+      const cand = heldKeyOrder[i].dir;
+      if (cand !== primary && (cand + primary) % 2 !== 0) {
+        secondary = cand;
+        break;
+      }
+    }
+    engine.set_held_dirs(primary, secondary, cameraRelative);
   } else {
-    engine.set_held_dir(-1, cameraRelative);
+    engine.set_held_dirs(-1, -1, cameraRelative);
   }
 }
 
@@ -1171,10 +1255,28 @@ function wireKeyboardAndUI() {
     engine?.restart_level();
     hideOutcome();
   });
+  document.getElementById("outcomeReplayBtn").addEventListener("click", () => {
+    if (!engine) return;
+    const st = JSON.parse(engine.hud_state_json());
+    startLevelReplay(st.levelIndex);
+  });
   document.getElementById("outcomeSkipBtn").addEventListener("click", () => {
     if (!engine) return;
     if (!engine.next_level()) engine.load_level(0);
     hideOutcome();
+  });
+
+  document.getElementById("replaySpeedBtn").addEventListener("click", () => {
+    currentReplaySpeedIdx = (currentReplaySpeedIdx + 1) % REPLAY_SPEEDS.length;
+    const spd = REPLAY_SPEEDS[currentReplaySpeedIdx];
+    document.getElementById("replaySpeedBtn").textContent = `${spd}×`;
+    engine?.set_replay_speed(spd);
+  });
+
+  document.getElementById("replayStopBtn").addEventListener("click", () => {
+    engine?.stop_replay();
+    hideOutcome();
+    lastHudJson = "";
   });
 
   levelsDialog.addEventListener("close", () => {
@@ -1250,6 +1352,30 @@ function wireKeyboardAndUI() {
     a.download = "bits-battle-showcase.ccl";
     a.click();
     URL.revokeObjectURL(url);
+  });
+
+  document.getElementById("exportTwsBtn").addEventListener("click", () => {
+    if (!engine) return;
+    const bytes = engine.export_tws_bytes();
+    const blob = new Blob([bytes], { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "bits-battle-solutions.tws";
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  document.getElementById("verifyTwsBtn").addEventListener("click", () => {
+    if (!engine) return;
+    const res = JSON.parse(engine.verify_loaded_tws_json());
+    const metaEl = document.getElementById("packMetaLabel");
+    if (res.matched === 0) {
+      metaEl.textContent = "No .TWS solutions recorded or loaded yet — clear a level or import a .TWS file first!";
+    } else {
+      metaEl.textContent =
+        `⚡ Verified .TWS (${RULESET_NAMES[res.ruleset]}): ${res.passed} / ${res.matched} passed (${res.failed} failed)`;
+    }
   });
 
   const goPasswordOrNumber = () => {

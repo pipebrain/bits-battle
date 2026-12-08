@@ -8,7 +8,9 @@
   - **3D WebGPU**: Full 3D extruded architecture, 96×96 shallow-water liquids, volumetric flames/smoke/sparks, dynamic lights, fog, and 4 cameras (**Diorama**, **2D HD**, **Chase 3D**, **1st-Person**).
   - **Win95 1:1**: Period-authentic Windows 95 WEP (`#008080` desktop, `#C0C0C0` 3D bevel window, sunken `9×9` discrete viewport, floating Level/Password placard, yellow/green 3-digit `17×23` LED counters, and `4×2` inventory/hint swap). Ships with clean-room 16-color VGA pixel art and can load your original Win95 `CHIPS.DAT`, `CHIPS.EXE` (`NE` `BI_RLE4` `OBJ32_4` + `#200` LED digits), and `*.WAV` sound effects 100% locally in-browser!
   - **Amiga Smooth**: 1990 Commodore Amiga OCS/ECS copper-and-steel edition featuring continuous sub-tile pixel scrolling of the `9×9` viewport, constant-velocity linear sprite/crate/monster gliding, multi-frame animated water/fire/exit/teleport tiles, and copper-blind level wipe transitions.
-  - **Independent Ruleset Toggle (`Win95 MS` vs. `Amiga / Lynx`)**: Mix any visual edition with either strict `CHIPS.EXE` MS timing (`110 ms` tick, even/odd parity, latch-open brown trap buttons) or responsive Amiga/Lynx rules (`100 ms` parity-free cadence, dynamic hold-down brown trap buttons).
+  - **Independent Ruleset Toggle (`Win95 MS` vs. `4-Subtick Atari Lynx`)**: Mix any visual edition with either strict `CHIPS.EXE` MS timing (`110 ms` tick, even/odd parity, latch-open brown trap buttons) or competition-grade **4-Subtick Atari Lynx** rules (`50 ms` `20 Hz` subticks, 4-subtick walk / 2-subtick slide / 8-subtick Teeth & Blob timers, two-key perpendicular **Block Slapping**, clockwise `E→S→W→N` random force floors, Lynx fire-as-wall & blue-key-destruction rules, force-floor perpendicular substitution, and dynamic hold-down brown trap buttons). Auto-detects `0x0002AAAC` (MS) and `0x0003AAAC` (Lynx) `.DAT` / `.CCL` headers!
+- **Tile World `.TWS` Solution Replay Player, Live Recorder & Batch Verifier**:
+  - Automatically records your playthroughs at `20 Hz` tick precision, exports standard binary `.TWS` (`0x999B3335`) solution files, imports community `.TWS` files, plays visual replays (`1×` / `2×` / `4×`) across **3D First-Person / Diorama**, **Win95 1:1**, or **Amiga Smooth**, and headlessly verifies entire `.TWS` solution packs in milliseconds.
 - **128×128 Procedural HD Sprites & PBR Normal-Mapped Tiles**: Pure-Rust 128-layer SDF/procedural `Rgba8UnormSrgb` albedo + Sobel-derived normal, roughness, and emissive texture arrays generated at startup with zero copyrighted external assets.
 - **3D Architecture, Liquids & Physics**:
   - Extruded 3D bevelled stone/metal walls, pneumatic hydraulic toggle walls & doors, raised 3D ice corner bumpers, translucent energy panels, and scrolling neon conveyors.
@@ -59,7 +61,7 @@ Then open `http://127.0.0.1:8790/` on desktop or mobile.
 | **`E`** (or top edition pills) | Switch between **3D WebGPU**, **Win95 1:1**, and **Amiga Smooth** editions |
 | **`R`** | Restart current level |
 | **`M`** | Toggle audio (Win95 `.WAV` samples when imported, or WebAudio synth) |
-| **`Win95 Files`** or **Drag & Drop Folder/Files** | Import local `CHIPS.DAT`, `.CCL`, `CHIPS.EXE` (`OBJ32_4` + `#200` LEDs), `OBJ32_4.BMP`, and `*.WAV` files (cached locally in browser IndexedDB) |
+| **`Pack / .TWS`** or **Drag & Drop Folder/Files** | Import local `CHIPS.DAT`, `.CCL` (`0x0002AAAC` MS / `0x0003AAAC` Lynx), `.TWS` solution replays, `CHIPS.EXE` (`OBJ32_4` + `#200` LEDs), `OBJ32_4.BMP`, and `*.WAV` files |
 
 ## Project Structure
 
@@ -67,9 +69,10 @@ Then open `http://127.0.0.1:8790/` on desktop or mobile.
 src/
   lib.rs          # wasm-bindgen BitsBattleEngine entry point & 110ms tick accumulator
   tiles.rs        # Tile IDs (0x00..=0x6F), directions, death autopsies, and sound cues
-  dat_parser.rs   # Binary RLE .DAT / .CCL levelset decoder & encoder
+  dat_parser.rs   # Binary RLE .DAT / .CCL levelset decoder & encoder (0x0002AAAC MS & 0x0003AAAC Lynx)
+  tws.rs          # Clean-room Tile World .TWS binary solution codec, 20Hz recorder, replay player & verifier
   win95_res.rs    # Win16 NE CHIPS.EXE & BI_RLE4 DIB extractor + clean-room Win95 VGA & Amiga OCS atlases
-  mscc.rs         # Tick-accurate Win95 MS & Amiga/Lynx simulation (DoTick, MonsterLoop, SlipLoop)
+  mscc.rs         # Tick-accurate Win95 MS & 4-Subtick Atari Lynx simulation engines
   levels.rs       # Built-in 6-level original 3D Showcase Pack
   assets.rs       # Procedural 128x128 x 128-layer HD Albedo + PBR Normal/Roughness/Emissive generator
   physics_fx.rs   # 96x96 shallow-water wave solver, 3D debris physics, particles & decals

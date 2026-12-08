@@ -12,4 +12,6 @@
 *.bmp
 *.MID
 *.mid
+*.TWS
+*.tws
 .DS_Store

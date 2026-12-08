@@ -231,6 +231,7 @@ pub struct Monster {
     pub xdir: i32,
     pub ydir: i32,
     pub slipping: bool,
+    pub rem_ticks: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -241,17 +242,18 @@ pub struct Slipper {
     pub xdir: i32,
     pub ydir: i32,
     pub is_monster: bool, // Note: misnamed `isblock` in structs.asm; 0=Block, 1=Monster
+    pub rem_ticks: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Ruleset {
-    /// Strict `CHIPS.EXE` Windows 95 simulation: `110 ms` tick, even/odd step parity,
-    /// latch-open brown trap buttons, `0.44s` idle snap-to-South, `1.1s` MSCC clock.
+    /// Strict `CHIPS.EXE` Windows 95 simulation: `110 ms` tick (`2` 20Hz subticks of `55 ms`),
+    /// even/odd step parity, latch-open brown trap buttons, `0.44s` idle snap-to-South, `1.1s` MSCC clock.
     MsWin95 = 0,
-    /// Amiga / Atari Lynx simulation: responsive `100 ms` tick (`1.00s` true clock,
-    /// parity-free 2-tick step cadence), dynamic hold-down brown trap buttons,
-    /// and persistent facing direction without idle South-snap.
+    /// True 4-Subtick Atari Lynx / Amiga simulation (`50 ms` 20Hz subticks: `4` subticks normal walk,
+    /// `2` subticks ice/force-floor slide, `8` subticks Teeth/Blob, diagonal block slapping,
+    /// clockwise `E->S->W->N` random force floors, Lynx collision rules, dynamic hold-down traps).
     AmigaLynx = 1,
 }
 
@@ -263,10 +265,28 @@ impl Ruleset {
         }
     }
 
+    /// Full step cadence (`0.220s` in Win95 MS, `0.200s` = `4` subticks in Lynx/Amiga).
+    pub fn walk_duration_seconds(self) -> f32 {
+        match self {
+            Ruleset::MsWin95 => 0.220,
+            Ruleset::AmigaLynx => 0.200,
+        }
+    }
+
+    /// Slide step cadence (`0.110s` in Win95 MS, `0.100s` = `2` subticks in Lynx/Amiga).
     pub fn tick_seconds(self) -> f32 {
         match self {
             Ruleset::MsWin95 => 0.110,
             Ruleset::AmigaLynx => 0.100,
+        }
+    }
+
+    /// Unified `20 Hz` `.TWS` subtick duration (`0.055s` in MS so 2 subticks = `110ms` `DoTick`;
+    /// `0.050s` in Lynx so 4 subticks = `200ms` walk & 20 subticks = `1.000s` exact second).
+    pub fn subtick_seconds(self) -> f32 {
+        match self {
+            Ruleset::MsWin95 => 0.055,
+            Ruleset::AmigaLynx => 0.050,
         }
     }
 }
@@ -393,9 +413,19 @@ pub struct MsccGame {
     pub slide_dir: (i32, i32),
     pub is_buffered: bool,
     pub buffered_dir: (i32, i32),
+    pub buffered_slap_dir: Option<Dir>,
     pub held_dir: Option<Dir>,
+    pub held_secondary_dir: Option<Dir>,
     pub chip_has_moved: bool,
-    chip_cooldown: u8,
+    lynx_chip_rem: u8,
+    lynx_ff_override_ready: bool,
+    lynx_hazard_cooldowns: Vec<(i32, i32, u8)>,
+    pub lynx_rnd_slide_dir: Dir,
+    pub stepping: u8,
+    pub tws_tick: u32,
+    pub level_initial_rng_seed: u32,
+    pub level_initial_rnd_slide_dir: Dir,
+    pub level_initial_stepping: u8,
     pub have_mouse_target: bool,
     pub mouse_target: (i32, i32),
     pub idle_tick_count: u16,
@@ -420,6 +450,7 @@ pub struct MsccGame {
     /// Global `CurrentTick` (`data.asm:216`) — never reset across levels/restarts!
     pub current_tick: u16,
     pub rng: MsccRng,
+    pub walker_rng: MsccRng,
     next_monster_id: u32,
     pub pending_fx: Vec<FxEvent>,
     pub pending_sfx: Vec<SoundEffect>,
@@ -445,9 +476,20 @@ impl MsccGame {
             slide_dir: (0, 0),
             is_buffered: false,
             buffered_dir: (0, 0),
+            buffered_slap_dir: None,
             held_dir: None,
+            held_secondary_dir: None,
             chip_has_moved: false,
-            chip_cooldown: 0,
+            lynx_chip_rem: 0,
+            lynx_ff_override_ready: false,
+            lynx_hazard_cooldowns: Vec::with_capacity(8),
+            // Starts at North so first clockwise `turn_right()` pushes East (`rulecomp.html`)!
+            lynx_rnd_slide_dir: Dir::North,
+            stepping: 0,
+            tws_tick: 0,
+            level_initial_rng_seed: seed as u32,
+            level_initial_rnd_slide_dir: Dir::North,
+            level_initial_stepping: 0,
             have_mouse_target: false,
             mouse_target: (0, 0),
             idle_tick_count: 0,
@@ -471,6 +513,7 @@ impl MsccGame {
             teleport_list: Vec::new(),
             current_tick: 0,
             rng: MsccRng::new(seed),
+            walker_rng: MsccRng::new(0x5A3C),
             next_monster_id: 1,
             pending_fx: Vec::with_capacity(32),
             pending_sfx: Vec::with_capacity(16),
@@ -504,9 +547,23 @@ impl MsccGame {
         self.slide_dir = (0, 0);
         self.is_buffered = false;
         self.buffered_dir = (0, 0);
+        self.buffered_slap_dir = None;
         self.held_dir = None;
+        self.held_secondary_dir = None;
         self.chip_has_moved = false;
-        self.chip_cooldown = 0;
+        self.lynx_chip_rem = 0;
+        self.lynx_ff_override_ready = false;
+        self.lynx_hazard_cooldowns.clear();
+        self.tws_tick = 0;
+        // Under Lynx, walkers re-seed deterministically at the start of every level (`rulecomp.html`)!
+        self.walker_rng = MsccRng::new(0x5A3C);
+        self.level_initial_rng_seed = self.rng.seed;
+        self.level_initial_rnd_slide_dir = self.lynx_rnd_slide_dir;
+        self.level_initial_stepping = if self.ruleset == Ruleset::MsWin95 {
+            if (self.current_tick & 1) != 0 { 4 } else { 0 }
+        } else {
+            self.stepping & 7
+        };
         self.have_mouse_target = false;
         self.idle_tick_count = 0;
         self.step_count = 0;
@@ -571,6 +628,20 @@ impl MsccGame {
         )
     }
 
+    /// Configure exact deterministic `.TWS` starting state immediately after `load_level`.
+    pub fn apply_tws_start_state(&mut self, prng_seed: u32, stepping: u8, rnd_slide_dir: Dir) {
+        self.rng.seed = prng_seed;
+        self.stepping = stepping & 7;
+        self.lynx_rnd_slide_dir = rnd_slide_dir;
+        if self.ruleset == Ruleset::MsWin95 {
+            self.current_tick = if (stepping & 4) != 0 { 1 } else { 0 };
+        }
+        self.tws_tick = 0;
+        self.level_initial_rng_seed = prng_seed;
+        self.level_initial_rnd_slide_dir = rnd_slide_dir;
+        self.level_initial_stepping = self.stepping;
+    }
+
     /// Synchronous key/D-pad directional press (`WM_KEYDOWN` in `seg2.asm:4000`).
     pub fn input_direction(&mut self, dir: Dir) {
         if self.paused || self.autopsy != Autopsy::Alive {
@@ -579,13 +650,55 @@ impl MsccGame {
         self.level_placard_visible = false;
         self.has_started_moving = true;
         let (dx, dy) = dir.delta();
-        self.move_chip((dx, dy), true, true);
+        if self.ruleset == Ruleset::AmigaLynx {
+            if self.lynx_chip_rem == 0 && !self.is_sliding {
+                let ok = self.move_chip((dx, dy), true, true);
+                if ok {
+                    self.lynx_chip_rem = self.lynx_move_duration_for_chip();
+                } else {
+                    // Lynx failed move imposes zero cooldown — can retry next 50ms subtick!
+                    self.chip_has_moved = false;
+                }
+            } else {
+                self.is_buffered = true;
+                self.buffered_dir = (dx, dy);
+            }
+        } else {
+            self.move_chip((dx, dy), true, true);
+        }
     }
 
-    /// Update continuous held direction (`GetKeyState` / D-pad hold) without OS key-repeat lag.
+    /// Lynx diagonal / simultaneous two-key input (`primary` movement + `secondary` perpendicular block slap).
+    pub fn input_diagonal(&mut self, primary: Dir, secondary: Dir) {
+        if self.paused || self.autopsy != Autopsy::Alive {
+            return;
+        }
+        self.level_placard_visible = false;
+        self.has_started_moving = true;
+        if self.ruleset == Ruleset::AmigaLynx {
+            if self.lynx_chip_rem == 0 && !self.is_sliding {
+                self.try_lynx_block_slap(secondary);
+                let ok = self.move_chip(primary.delta(), true, true);
+                if ok {
+                    self.lynx_chip_rem = self.lynx_move_duration_for_chip();
+                } else {
+                    self.chip_has_moved = false;
+                }
+            } else {
+                self.is_buffered = true;
+                self.buffered_dir = primary.delta();
+                self.buffered_slap_dir = Some(secondary);
+            }
+        } else {
+            self.input_direction(primary);
+        }
+    }
+
+    /// Update continuous held primary & optional perpendicular subordinate direction (for Lynx block slapping).
     pub fn set_held_direction(&mut self, dir: Option<Dir>) {
         if self.paused || self.autopsy != Autopsy::Alive {
             self.held_dir = None;
+            self.held_secondary_dir = None;
             return;
         }
         if dir.is_some() {
@@ -593,6 +706,14 @@ impl MsccGame {
             self.has_started_moving = true;
         }
         self.held_dir = dir;
+    }
+
+    pub fn set_held_secondary_direction(&mut self, dir: Option<Dir>) {
+        if self.paused || self.autopsy != Autopsy::Alive {
+            self.held_secondary_dir = None;
+            return;
+        }
+        self.held_secondary_dir = dir;
     }
 
     /// Tap / click-to-walk target (`WM_LBUTTONDOWN`).
@@ -607,115 +728,307 @@ impl MsccGame {
         self.is_buffered = false;
     }
 
-    /// Advance one deterministic tick (`110 ms` in `MsWin95`, `100 ms` in `AmigaLynx`).
+    fn lynx_move_duration_for_chip(&self) -> u8 {
+        if self.is_sliding {
+            let low = self.lower[idx_of(self.chip_x, self.chip_y)];
+            if matches!(
+                low,
+                tile::ICE
+                    | tile::ICE_WALL_NW..=tile::ICE_WALL_SW
+                    | tile::FORCE_N
+                    | tile::FORCE_S
+                    | tile::FORCE_E
+                    | tile::FORCE_W
+                    | tile::FORCE_RANDOM
+            ) {
+                return 2;
+            }
+        }
+        4
+    }
+
+    fn try_lynx_block_slap(&mut self, slap_dir: Dir) -> bool {
+        let (sx, sy) = slap_dir.delta();
+        let bx = self.chip_x + sx;
+        let by = self.chip_y + sy;
+        if in_bounds(bx, by)
+            && self.upper[idx_of(bx, by)] == tile::BLOCK
+            && self.find_slipper(bx, by).is_none()
+        {
+            return self.move_block((bx, by), (sx, sy), 0xFF, None);
+        }
+        false
+    }
+
+    /// Unified `20 Hz` `.TWS` subtick step (`55 ms` half-`DoTick` in `MsWin95`; `50 ms` frame in `AmigaLynx`).
+    pub fn step_20hz_subtick(&mut self) {
+        if self.paused || !self.has_started_moving || self.autopsy != Autopsy::Alive {
+            return;
+        }
+        self.tws_tick = self.tws_tick.saturating_add(1);
+        match self.ruleset {
+            Ruleset::MsWin95 => {
+                if (self.tws_tick & 1) == 0 {
+                    self.step_ms_dotick();
+                }
+            }
+            Ruleset::AmigaLynx => {
+                self.step_lynx_subtick();
+            }
+        }
+    }
+
+    /// Advance one full MS `110 ms` `DoTick` (or 2 Lynx `50 ms` subticks when called from legacy 10Hz tests).
     pub fn step_tick(&mut self) {
         if self.paused || !self.has_started_moving || self.autopsy != Autopsy::Alive {
             return;
         }
-        self.current_tick = self.current_tick.wrapping_add(1);
-        let tick = self.current_tick;
-
         match self.ruleset {
             Ruleset::MsWin95 => {
-                if (tick & 1) == 0 {
-                    // === EVEN TICK PHASE 1: Chip voluntary / buffered / held / mouse / idle ===
-                    if !self.is_sliding {
-                        if self.chip_has_moved {
-                            self.chip_has_moved = false;
-                        } else if self.is_buffered {
-                            let bdir = self.buffered_dir;
-                            self.is_buffered = false;
-                            self.have_mouse_target = false;
-                            if self.autopsy == Autopsy::Alive {
-                                self.move_chip(bdir, true, true);
-                                self.chip_has_moved = false;
-                            }
-                        } else if let Some(hdir) = self.held_dir {
-                            self.have_mouse_target = false;
-                            if self.autopsy == Autopsy::Alive {
-                                self.move_chip(hdir.delta(), true, true);
-                                self.chip_has_moved = false;
-                            }
-                        } else if self.have_mouse_target {
-                            self.do_mouse_step_even_tick();
-                        } else {
-                            let prev_idle = self.idle_tick_count;
-                            self.idle_tick_count = self.idle_tick_count.saturating_add(1);
-                            if prev_idle >= 2 {
-                                let cidx = idx_of(self.chip_x, self.chip_y);
-                                let up = self.upper[cidx];
-                                if up != tile::CHIP_S && up != tile::SWIM_S {
-                                    self.upper[cidx] = if self.lower[cidx] == tile::WATER {
-                                        tile::SWIM_S
-                                    } else {
-                                        tile::CHIP_S
-                                    };
-                                    self.chip_dir = Dir::South;
-                                }
-                            }
-                        }
-                    }
+                self.tws_tick = self.tws_tick.saturating_add(2);
+                self.step_ms_dotick();
+            }
+            Ruleset::AmigaLynx => {
+                self.tws_tick = self.tws_tick.saturating_add(1);
+                self.step_lynx_subtick();
+            }
+        }
+    }
 
-                    // === EVEN TICK PHASE 2: Non-slipping Monsters ===
-                    if self.autopsy == Autopsy::Alive && !self.monsters.is_empty() {
-                        let is_even_turn = (tick & 3) == 0;
-                        self.monster_loop(is_even_turn);
-                        if self.autopsy != Autopsy::Alive && self.autopsy != Autopsy::LevelComplete
-                        {
-                            self.held_dir = None;
-                            self.pending_sfx.push(SoundEffect::ChipDeath);
-                            return;
+    /// Authentic 4-subtick (`50 ms` / `20 Hz`) Atari Lynx simulation frame (`rulecomp.html`).
+    pub fn step_lynx_subtick(&mut self) {
+        if self.paused || !self.has_started_moving || self.autopsy != Autopsy::Alive {
+            return;
+        }
+        self.current_tick = self.current_tick.wrapping_add(1);
+        let subtick = self.tws_tick.wrapping_add(self.stepping as u32);
+
+        // 1. Decay 6-subtick Lynx bomb/water splash cooldowns
+        for entry in &mut self.lynx_hazard_cooldowns {
+            entry.2 = entry.2.saturating_sub(1);
+        }
+        self.lynx_hazard_cooldowns.retain(|e| e.2 > 0);
+
+        // 2. Chip 4-subtick / 2-subtick motion timer
+        self.lynx_chip_rem = self.lynx_chip_rem.saturating_sub(1);
+        if self.lynx_chip_rem == 0 && self.autopsy == Autopsy::Alive {
+            self.chip_has_moved = false;
+
+            if self.is_sliding {
+                let cur_low = self.lower[idx_of(self.chip_x, self.chip_y)];
+                let on_force = matches!(
+                    cur_low,
+                    tile::FORCE_N
+                        | tile::FORCE_S
+                        | tile::FORCE_E
+                        | tile::FORCE_W
+                        | tile::FORCE_RANDOM
+                );
+
+                // Lynx Force-Floor alternation: after 1 involuntary force-floor slide, Chip may
+                // substitute a perpendicular voluntary move (`rulecomp.html`)!
+                let mut substituted = false;
+                if on_force && self.lynx_ff_override_ready {
+                    let cand = if self.is_buffered {
+                        Some(self.buffered_dir)
+                    } else {
+                        self.held_dir.map(|d| d.delta())
+                    };
+                    if let Some(vd) = cand {
+                        let same = vd == self.slide_dir;
+                        let opposite = vd == (-self.slide_dir.0, -self.slide_dir.1);
+                        if !same && !opposite {
+                            self.is_buffered = false;
+                            self.buffered_slap_dir = None;
+                            self.lynx_ff_override_ready = false;
+                            let moved = self.move_chip(vd, true, true);
+                            self.chip_has_moved = false;
+                            if moved {
+                                self.lynx_chip_rem = self.lynx_move_duration_for_chip();
+                                substituted = true;
+                            }
                         }
                     }
-                } else {
-                    // === ODD TICK PHASE 1b: Buffered keystroke ===
-                    if self.is_buffered && !self.is_sliding && !self.chip_has_moved {
-                        let bdir = self.buffered_dir;
-                        if self.autopsy == Autopsy::Alive {
-                            self.move_chip(bdir, true, true);
+                }
+
+                if !substituted && self.autopsy == Autopsy::Alive {
+                    let sdir = self.slide_dir;
+                    let moved = self.move_chip(sdir, false, true);
+                    if !moved && self.is_sliding && self.autopsy == Autopsy::Alive {
+                        let mut rev = (-self.slide_dir.0, -self.slide_dir.1);
+                        let (cx, cy) = (self.chip_x, self.chip_y);
+                        self.slide_movement((cx, cy), (cx, cy), &mut rev, SlideWho::Chip, None);
+                        let sdir2 = self.slide_dir;
+                        let moved2 = self.move_chip(sdir2, false, true);
+                        if !moved2 && self.autopsy == Autopsy::Alive {
+                            let mut rev2 = (-self.slide_dir.0, -self.slide_dir.1);
+                            let (cx2, cy2) = (self.chip_x, self.chip_y);
+                            self.slide_movement(
+                                (cx2, cy2),
+                                (cx2, cy2),
+                                &mut rev2,
+                                SlideWho::Chip,
+                                None,
+                            );
                         }
-                        self.is_buffered = false;
-                        self.have_mouse_target = false;
+                    }
+                    let new_low = self.lower[idx_of(self.chip_x, self.chip_y)];
+                    self.lynx_ff_override_ready = matches!(
+                        new_low,
+                        tile::FORCE_N
+                            | tile::FORCE_S
+                            | tile::FORCE_E
+                            | tile::FORCE_W
+                            | tile::FORCE_RANDOM
+                    );
+                    self.lynx_chip_rem = if self.is_sliding {
+                        self.lynx_move_duration_for_chip()
+                    } else {
+                        4
+                    };
+                }
+            } else {
+                // Subordinate perpendicular Block Slap!
+                if let Some(slap) = self.buffered_slap_dir.take().or(self.held_secondary_dir) {
+                    self.try_lynx_block_slap(slap);
+                }
+
+                // Voluntary move (0 cooldown on failed attempt!)
+                if self.is_buffered {
+                    let bdir = self.buffered_dir;
+                    self.is_buffered = false;
+                    self.have_mouse_target = false;
+                    if self.move_chip(bdir, true, true) {
+                        self.lynx_chip_rem = self.lynx_move_duration_for_chip();
+                    } else {
+                        self.chip_has_moved = false;
+                    }
+                } else if let Some(hdir) = self.held_dir {
+                    self.have_mouse_target = false;
+                    if self.move_chip(hdir.delta(), true, true) {
+                        self.lynx_chip_rem = self.lynx_move_duration_for_chip();
+                    } else {
+                        self.chip_has_moved = false;
+                    }
+                } else if self.have_mouse_target {
+                    let prev_pos = (self.chip_x, self.chip_y);
+                    self.do_mouse_step_even_tick();
+                    if (self.chip_x, self.chip_y) != prev_pos {
+                        self.lynx_chip_rem = self.lynx_move_duration_for_chip();
+                    }
+                } else if self.lower[idx_of(self.chip_x, self.chip_y)] == tile::TRAP
+                    && !self.is_trap_closed(self.chip_x, self.chip_y)
+                {
+                    // Under Lynx, when a brown button opens a beartrap, Chip departs involuntarily
+                    let d = self.chip_dir.delta();
+                    if self.move_chip(d, false, true) {
+                        self.lynx_chip_rem = self.lynx_move_duration_for_chip();
                     }
                 }
             }
-            Ruleset::AmigaLynx => {
-                // Parity-free 2-tick step cadence without odd/even stutter!
-                self.chip_cooldown = self.chip_cooldown.saturating_sub(1);
-                if self.chip_cooldown == 0 {
-                    self.chip_has_moved = false;
-                }
-                if !self.is_sliding && self.chip_cooldown == 0 {
-                    if self.is_buffered {
-                        let bdir = self.buffered_dir;
-                        self.is_buffered = false;
-                        self.have_mouse_target = false;
-                        if self.autopsy == Autopsy::Alive {
-                            self.move_chip(bdir, true, true);
-                        }
-                    } else if let Some(hdir) = self.held_dir {
-                        self.have_mouse_target = false;
-                        if self.autopsy == Autopsy::Alive {
-                            self.move_chip(hdir.delta(), true, true);
-                        }
-                    } else if self.have_mouse_target {
-                        self.do_mouse_step_even_tick();
-                        if (self.chip_x, self.chip_y) != self.mouse_target {
-                            self.chip_cooldown = 2;
-                            self.chip_has_moved = true;
-                        }
-                    }
-                }
+        }
 
-                if (tick & 1) == 0 && self.autopsy == Autopsy::Alive && !self.monsters.is_empty() {
-                    let is_even_turn = (tick & 3) == 0;
-                    self.monster_loop(is_even_turn);
-                    if self.autopsy != Autopsy::Alive && self.autopsy != Autopsy::LevelComplete {
-                        self.held_dir = None;
-                        self.pending_sfx.push(SoundEffect::ChipDeath);
-                        return;
+        if self.autopsy != Autopsy::Alive {
+            return;
+        }
+
+        // 3. Sliding Blocks & Slipping Monsters (2-subtick double speed; 4-subtick for Blob)
+        self.slip_loop_lynx();
+        if self.autopsy != Autopsy::Alive {
+            if self.autopsy != Autopsy::LevelComplete {
+                self.held_dir = None;
+                self.pending_sfx.push(SoundEffect::ChipDeath);
+            }
+            return;
+        }
+
+        // 4. Non-Slipping Monsters (4-subtick normal speed, 8-subtick Teeth & Blob)
+        if !self.monsters.is_empty() {
+            let is_half_speed_turn = (subtick % 8) == 0;
+            self.monster_loop_lynx(is_half_speed_turn);
+            if self.autopsy != Autopsy::Alive && self.autopsy != Autopsy::LevelComplete {
+                self.held_dir = None;
+                self.pending_sfx.push(SoundEffect::ChipDeath);
+                return;
+            }
+        }
+
+        // 5. True 20Hz Game Clock Countdown (20 subticks * 50ms = 1.000s)
+        if self.time_remaining > 0 && self.tws_tick > 0 && (self.tws_tick % 20) == 0 {
+            self.time_remaining -= 1;
+            if self.time_remaining <= 15 && self.time_remaining > 0 {
+                self.pending_sfx.push(SoundEffect::Tick);
+            }
+            if self.time_remaining == 0 {
+                self.held_dir = None;
+                self.pending_sfx.push(SoundEffect::ChipDeathByTime);
+                self.autopsy = Autopsy::OutOfTime;
+            }
+        }
+    }
+
+    fn step_ms_dotick(&mut self) {
+        self.current_tick = self.current_tick.wrapping_add(1);
+        let tick = self.current_tick;
+
+        if (tick & 1) == 0 {
+            // === EVEN TICK PHASE 1: Chip voluntary / buffered / held / mouse / idle ===
+            if !self.is_sliding {
+                if self.chip_has_moved {
+                    self.chip_has_moved = false;
+                } else if self.is_buffered {
+                    let bdir = self.buffered_dir;
+                    self.is_buffered = false;
+                    self.have_mouse_target = false;
+                    if self.autopsy == Autopsy::Alive {
+                        self.move_chip(bdir, true, true);
+                        self.chip_has_moved = false;
+                    }
+                } else if let Some(hdir) = self.held_dir {
+                    self.have_mouse_target = false;
+                    if self.autopsy == Autopsy::Alive {
+                        self.move_chip(hdir.delta(), true, true);
+                        self.chip_has_moved = false;
+                    }
+                } else if self.have_mouse_target {
+                    self.do_mouse_step_even_tick();
+                } else {
+                    let prev_idle = self.idle_tick_count;
+                    self.idle_tick_count = self.idle_tick_count.saturating_add(1);
+                    if prev_idle >= 2 {
+                        let cidx = idx_of(self.chip_x, self.chip_y);
+                        let up = self.upper[cidx];
+                        if up != tile::CHIP_S && up != tile::SWIM_S {
+                            self.upper[cidx] = if self.lower[cidx] == tile::WATER {
+                                tile::SWIM_S
+                            } else {
+                                tile::CHIP_S
+                            };
+                            self.chip_dir = Dir::South;
+                        }
                     }
                 }
+            }
+
+            // === EVEN TICK PHASE 2: Non-slipping Monsters ===
+            if self.autopsy == Autopsy::Alive && !self.monsters.is_empty() {
+                let is_even_turn = (tick & 3) == 0;
+                self.monster_loop(is_even_turn);
+                if self.autopsy != Autopsy::Alive && self.autopsy != Autopsy::LevelComplete {
+                    self.held_dir = None;
+                    self.pending_sfx.push(SoundEffect::ChipDeath);
+                    return;
+                }
+            }
+        } else {
+            // === ODD TICK PHASE 1b: Buffered keystroke ===
+            if self.is_buffered && !self.is_sliding && !self.chip_has_moved {
+                let bdir = self.buffered_dir;
+                if self.autopsy == Autopsy::Alive {
+                    self.move_chip(bdir, true, true);
+                }
+                self.is_buffered = false;
+                self.have_mouse_target = false;
             }
         }
 
@@ -879,6 +1192,7 @@ impl MsccGame {
             xdir,
             ydir,
             slipping: false,
+            rem_ticks: 0,
         });
 
         if self.upper[pos] != t {
@@ -1034,6 +1348,9 @@ impl MsccGame {
         for i in 0..self.monsters.len() {
             let t = self.monsters[i].tile;
             if (tile::TANK_N..=tile::TANK_E).contains(&t) {
+                if self.ruleset == Ruleset::AmigaLynx && self.monsters[i].rem_ticks > 0 {
+                    continue;
+                }
                 let d = Dir::from_low_bits(t).turn_around();
                 let (nx, ny) = d.delta();
                 let nt = set_tile_dir(t, d);
@@ -1076,6 +1393,32 @@ impl MsccGame {
             if can_enter && self.find_monster(mx, my).is_none() {
                 self.new_monster(clone_tile, mx, my, dx, dy, true);
                 self.pending_fx.push(FxEvent::CloneSpawned { x: mx, y: my });
+                // Under Lynx, a cloned creature departs the clone machine immediately (`rulecomp.html`)!
+                if self.ruleset == Ruleset::AmigaLynx
+                    && let Some(mi) = self.find_monster(mx, my)
+                {
+                    let mut pos = (mx, my);
+                    let mut ndir = (dx, dy);
+                    let s = self.move_monster(&mut pos, &mut ndir, clone_tile);
+                    if s == MonsterMove::Alive {
+                        let t = self.upper[idx_of(pos.0, pos.1)];
+                        self.monsters[mi].tile = t;
+                        self.monsters[mi].x = pos.0;
+                        self.monsters[mi].y = pos.1;
+                        self.monsters[mi].xdir = ndir.0;
+                        self.monsters[mi].ydir = ndir.1;
+                        self.monsters[mi].rem_ticks =
+                            if (tile::TEETH_N..=tile::TEETH_E).contains(&t)
+                                || (tile::BLOB_N..=tile::BLOB_E).contains(&t)
+                            {
+                                8
+                            } else {
+                                4
+                            };
+                    } else if s == MonsterMove::Dead {
+                        self.delete_monster(mi);
+                    }
+                }
             }
         } else if (tile::BLOCK_N..=tile::BLOCK_E).contains(&clone_tile) {
             let d = Dir::from_low_bits(clone_tile - tile::BLOCK_N);
@@ -1186,6 +1529,7 @@ impl MsccGame {
                     xdir: 0,
                     ydir: 0,
                     is_monster: false,
+                    rem_ticks: 0,
                 });
                 self.slip_list.len() - 1
             }))
@@ -1205,11 +1549,18 @@ impl MsccGame {
             tile::FORCE_S => (0, 1),
             tile::FORCE_E => (1, 0),
             tile::FORCE_W => (-1, 0),
-            tile::FORCE_RANDOM => match self.rng.rand_int(4) {
-                0 => (0, -1),
-                1 => (0, 1),
-                2 => (-1, 0),
-                _ => (1, 0),
+            tile::FORCE_RANDOM => match self.ruleset {
+                Ruleset::MsWin95 => match self.rng.rand_int(4) {
+                    0 => (0, -1),
+                    1 => (0, 1),
+                    2 => (-1, 0),
+                    _ => (1, 0),
+                },
+                Ruleset::AmigaLynx => {
+                    // Lynx deterministic clockwise cycle: East -> South -> West -> North (`rulecomp.html`)
+                    self.lynx_rnd_slide_dir = self.lynx_rnd_slide_dir.turn_right();
+                    self.lynx_rnd_slide_dir.delta()
+                }
             },
             tile::ICE_WALL_NW => match entry_dir {
                 (-1, 0) => (0, 1),
@@ -1260,6 +1611,26 @@ impl MsccGame {
         self.slip_list[si].x = dest.0;
         self.slip_list[si].y = dest.1;
         self.slip_list[si].is_monster = who == SlideWho::Monster;
+        if self.ruleset == Ruleset::AmigaLynx {
+            let is_blob = (tile::BLOB_N..=tile::BLOB_E).contains(&slip_tile);
+            let on_fast = matches!(
+                floor,
+                tile::ICE
+                    | tile::ICE_WALL_NW..=tile::ICE_WALL_SW
+                    | tile::FORCE_N
+                    | tile::FORCE_S
+                    | tile::FORCE_E
+                    | tile::FORCE_W
+                    | tile::FORCE_RANDOM
+            );
+            self.slip_list[si].rem_ticks = if is_blob {
+                if on_fast { 4 } else { 8 }
+            } else if on_fast {
+                2
+            } else {
+                4
+            };
+        }
 
         if who == SlideWho::Monster
             && let Some(mi) = self.find_monster(src.0, src.1)
@@ -1282,6 +1653,15 @@ impl MsccGame {
     ) -> Option<u8> {
         let idx = idx_of(pos.0, pos.1);
         if self.lower[idx] == tile::CLONE_MACHINE {
+            return None;
+        }
+        if self.ruleset == Ruleset::AmigaLynx
+            && check_upper
+            && self
+                .lynx_hazard_cooldowns
+                .iter()
+                .any(|&(hx, hy, r)| hx == pos.0 && hy == pos.1 && r > 0)
+        {
             return None;
         }
         let t = if check_upper {
@@ -1408,6 +1788,24 @@ impl MsccGame {
         if t as usize >= TILE_TABLE.len() {
             return None;
         }
+        if self.ruleset == Ruleset::AmigaLynx {
+            // Under Lynx, blocks cannot enter Hint, Exit, Boots, GreenKey, or YellowKey (`rulecomp.html`)
+            if matches!(
+                t,
+                tile::HINT
+                    | tile::EXIT
+                    | tile::GREEN_KEY
+                    | tile::YELLOW_KEY
+                    | tile::FLIPPER..=tile::SUCTION_BOOTS
+            ) {
+                return None;
+            }
+            if matches!(t, tile::ICE_WALL_NW..=tile::ICE_WALL_SW)
+                && !check_panel_walls(t, dir.0, dir.1, true)
+            {
+                return None;
+            }
+        }
         let row = TILE_TABLE[t as usize];
         if row[2] == 1 {
             return Some(row[3]);
@@ -1435,6 +1833,15 @@ impl MsccGame {
         if t as usize >= TILE_TABLE.len() {
             return None;
         }
+        if self.ruleset == Ruleset::AmigaLynx {
+            // Under Lynx: all monsters can enter ForceRandom; monsters cannot enter Hint, GreenKey, or YellowKey
+            if t == tile::FORCE_RANDOM {
+                return Some(4);
+            }
+            if matches!(t, tile::HINT | tile::GREEN_KEY | tile::YELLOW_KEY) {
+                return None;
+            }
+        }
         let row = TILE_TABLE[t as usize];
         let mut action = row[5];
         if row[4] == 1 {
@@ -1451,6 +1858,13 @@ impl MsccGame {
                 Some(action)
             }
             tile::FIRE => {
+                if self.ruleset == Ruleset::AmigaLynx {
+                    // Under Lynx, NO monster except Fireball ever enters Fire (`rulecomp.html`)!
+                    if (tile::FIREBALL_N..=tile::FIREBALL_E).contains(&monster_tile) {
+                        return Some(1);
+                    }
+                    return None;
+                }
                 if (tile::BUG_N..=tile::BUG_E).contains(&monster_tile)
                     || (tile::WALKER_N..=tile::WALKER_E).contains(&monster_tile)
                 {
@@ -1516,6 +1930,9 @@ impl MsccGame {
                     y: dest.1,
                     heavy: true,
                 });
+                if self.ruleset == Ruleset::AmigaLynx {
+                    self.lynx_hazard_cooldowns.push((dest.0, dest.1, 6));
+                }
                 block_tile_override = tile::DIRT;
             }
             4 => {
@@ -1535,6 +1952,9 @@ impl MsccGame {
                     x: dest.0,
                     y: dest.1,
                 });
+                if self.ruleset == Ruleset::AmigaLynx {
+                    self.lynx_hazard_cooldowns.push((dest.0, dest.1, 6));
+                }
                 block_tile_override = tile::FLOOR;
             }
             6 => {
@@ -1622,9 +2042,6 @@ impl MsccGame {
             }
             self.is_buffered = false;
             self.chip_has_moved = true;
-            if self.ruleset == Ruleset::AmigaLynx {
-                self.chip_cooldown = 2;
-            }
         }
         self.idle_tick_count = 0;
 
@@ -1994,7 +2411,14 @@ impl MsccGame {
         let mut dead = false;
         match action {
             0 | 1 => {
-                self.lower[idx_of(dest.0, dest.1)] = self.upper[idx_of(dest.0, dest.1)];
+                let dest_t = self.upper[idx_of(dest.0, dest.1)];
+                self.lower[idx_of(dest.0, dest.1)] =
+                    if self.ruleset == Ruleset::AmigaLynx && dest_t == tile::BLUE_KEY {
+                        // Under Lynx, monsters crossing a Blue Key destroy it (`rulecomp.html`)
+                        tile::FLOOR
+                    } else {
+                        dest_t
+                    };
             }
             2 => {
                 // Drowned in Water or Burned in Fire (dest tile stays untouched!)
@@ -2516,6 +2940,347 @@ impl MsccGame {
             }
         }
     }
+
+    /// 4-subtick Atari Lynx `SlipLoop` (`2` subticks on Ice/Force, `4` for Blob on Ice/Force).
+    fn slip_loop_lynx(&mut self) {
+        let mut i = 0usize;
+        while i < self.slip_list.len() {
+            self.slip_list[i].rem_ticks = self.slip_list[i].rem_ticks.saturating_sub(1);
+            if self.slip_list[i].rem_ticks > 0 {
+                i += 1;
+                continue;
+            }
+            let prev_len = self.slip_list.len();
+            let s = self.slip_list[i];
+            let mut pos = (s.x, s.y);
+            let mut dir = (s.xdir, s.ydir);
+
+            if s.is_monster {
+                let mi = self.find_monster(pos.0, pos.1);
+                let facing = set_tile_dir_xy(self.upper[idx_of(pos.0, pos.1)], dir.0, dir.1);
+                let mut status = self.move_monster(&mut pos, &mut dir, facing);
+                if status == MonsterMove::Blocked {
+                    let lower = self.lower[idx_of(pos.0, pos.1)];
+                    if matches!(lower, tile::ICE | tile::ICE_WALL_NW..=tile::ICE_WALL_SW) {
+                        dir = (-dir.0, -dir.1);
+                        let mut dummy = 0xFFu8;
+                        self.slide_movement(pos, pos, &mut dir, SlideWho::Monster, Some(&mut dummy));
+                        let f2 = set_tile_dir_xy(self.upper[idx_of(pos.0, pos.1)], dir.0, dir.1);
+                        status = self.move_monster(&mut pos, &mut dir, f2);
+                        if status == MonsterMove::Blocked {
+                            dir = (-dir.0, -dir.1);
+                            let mut dummy2 = 0xFFu8;
+                            self.slide_movement(
+                                pos,
+                                pos,
+                                &mut dir,
+                                SlideWho::Monster,
+                                Some(&mut dummy2),
+                            );
+                        }
+                    } else {
+                        let mut dummy = 0xFFu8;
+                        self.slide_movement(pos, pos, &mut dir, SlideWho::Monster, Some(&mut dummy));
+                    }
+                }
+
+                if status == MonsterMove::Alive {
+                    if let Some(idx) = mi
+                        && idx < self.monsters.len()
+                    {
+                        let nt = set_tile_dir_xy(self.upper[idx_of(pos.0, pos.1)], dir.0, dir.1);
+                        self.monsters[idx].x = pos.0;
+                        self.monsters[idx].y = pos.1;
+                        self.monsters[idx].xdir = dir.0;
+                        self.monsters[idx].ydir = dir.1;
+                        self.monsters[idx].tile = nt;
+                        self.monsters[idx].rem_ticks = 4;
+                    }
+                } else if status == MonsterMove::Dead
+                    && let Some(idx) = mi
+                {
+                    self.delete_monster(idx);
+                }
+            } else {
+                let mut moved = self.move_block(pos, dir, 0xFF, None);
+                if !moved {
+                    let lower = self.lower[idx_of(pos.0, pos.1)];
+                    if matches!(lower, tile::ICE | tile::ICE_WALL_NW..=tile::ICE_WALL_SW) {
+                        dir = (-dir.0, -dir.1);
+                        let mut dummy = 0xFFu8;
+                        self.slide_movement(pos, pos, &mut dir, SlideWho::Block, Some(&mut dummy));
+                        moved = self.move_block(pos, dir, 0xFF, None);
+                        if !moved {
+                            dir = (-dir.0, -dir.1);
+                            let mut dummy2 = 0xFFu8;
+                            self.slide_movement(
+                                pos,
+                                pos,
+                                &mut dir,
+                                SlideWho::Block,
+                                Some(&mut dummy2),
+                            );
+                        }
+                    } else {
+                        let mut dummy = 0xFFu8;
+                        self.slide_movement(pos, pos, &mut dir, SlideWho::Block, Some(&mut dummy));
+                    }
+                }
+                let _ = moved;
+            }
+
+            if self.slip_list.len() == prev_len {
+                i += 1;
+            }
+        }
+    }
+
+    /// 4-subtick Atari Lynx `MonsterLoop` (`4` subticks normal, `8` subticks Teeth & Blob,
+    /// single-choice Walker/Blob RNG with independent `walker_rng`, immediate retry next subtick if blocked).
+    fn monster_loop_lynx(&mut self, is_half_speed_turn: bool) {
+        let mut len = self.monsters.len();
+        let mut i = 0usize;
+
+        while i < len {
+            if self.monsters[i].slipping {
+                i += 1;
+                continue;
+            }
+            self.monsters[i].rem_ticks = self.monsters[i].rem_ticks.saturating_sub(1);
+            if self.monsters[i].rem_ticks > 0 {
+                i += 1;
+                continue;
+            }
+
+            let mut pos = (self.monsters[i].x, self.monsters[i].y);
+            let mdir = (self.monsters[i].xdir, self.monsters[i].ydir);
+            let mtile = self.monsters[i].tile;
+            if !is_monster(mtile) {
+                i += 1;
+                continue;
+            }
+            let lower = self.lower[idx_of(pos.0, pos.1)];
+            // Under Lynx, creatures always exit beartraps and clone machines in the direction they face!
+            let on_trap_or_clone = lower == tile::TRAP || lower == tile::CLONE_MACHINE;
+            let species = (mtile - tile::FIRST_MONSTER) / 4;
+            let mut newdir = mdir;
+            let mut status = MonsterMove::Blocked;
+
+            match species {
+                0 => {
+                    // Bug: Left, Straight, Right, Back
+                    let cands = if on_trap_or_clone {
+                        vec![mdir]
+                    } else {
+                        vec![
+                            turn_left_xy(mdir.0, mdir.1),
+                            mdir,
+                            turn_right_xy(mdir.0, mdir.1),
+                            (-mdir.0, -mdir.1),
+                        ]
+                    };
+                    for cand in cands {
+                        newdir = cand;
+                        let f = set_tile_dir_xy(self.monsters[i].tile, newdir.0, newdir.1);
+                        status = self.move_monster(&mut pos, &mut newdir, f);
+                        if status != MonsterMove::Blocked {
+                            break;
+                        }
+                    }
+                }
+                1 => {
+                    // Fireball: Straight, Right, Left, Back
+                    let cands = if on_trap_or_clone {
+                        vec![mdir]
+                    } else {
+                        vec![
+                            mdir,
+                            turn_right_xy(mdir.0, mdir.1),
+                            turn_left_xy(mdir.0, mdir.1),
+                            (-mdir.0, -mdir.1),
+                        ]
+                    };
+                    for cand in cands {
+                        newdir = cand;
+                        let f = set_tile_dir_xy(self.monsters[i].tile, newdir.0, newdir.1);
+                        status = self.move_monster(&mut pos, &mut newdir, f);
+                        if status != MonsterMove::Blocked {
+                            break;
+                        }
+                    }
+                }
+                2 => {
+                    // Ball: Straight, Back
+                    let cands = if on_trap_or_clone {
+                        vec![mdir]
+                    } else {
+                        vec![mdir, (-mdir.0, -mdir.1)]
+                    };
+                    for cand in cands {
+                        newdir = cand;
+                        let f = set_tile_dir_xy(self.monsters[i].tile, newdir.0, newdir.1);
+                        status = self.move_monster(&mut pos, &mut newdir, f);
+                        if status != MonsterMove::Blocked {
+                            break;
+                        }
+                    }
+                }
+                3 => {
+                    // Tank
+                    newdir = mdir;
+                    if newdir != (0, 0) {
+                        let f = set_tile_dir_xy(mtile, newdir.0, newdir.1);
+                        status = self.move_monster(&mut pos, &mut newdir, f);
+                        if status == MonsterMove::Blocked {
+                            let held = lower == tile::TRAP && self.is_trap_closed(pos.0, pos.1);
+                            if !held {
+                                self.monsters[i].xdir = 0;
+                                self.monsters[i].ydir = 0;
+                            }
+                        }
+                    }
+                }
+                4 => {
+                    // Glider: Straight, Left, Right, Back
+                    let cands = if on_trap_or_clone {
+                        vec![mdir]
+                    } else {
+                        vec![
+                            mdir,
+                            turn_left_xy(mdir.0, mdir.1),
+                            turn_right_xy(mdir.0, mdir.1),
+                            (-mdir.0, -mdir.1),
+                        ]
+                    };
+                    for cand in cands {
+                        newdir = cand;
+                        let f = set_tile_dir_xy(self.monsters[i].tile, newdir.0, newdir.1);
+                        status = self.move_monster(&mut pos, &mut newdir, f);
+                        if status != MonsterMove::Blocked {
+                            break;
+                        }
+                    }
+                }
+                5 => {
+                    // Teeth: Half-speed (8 subticks)
+                    if !is_half_speed_turn {
+                        i += 1;
+                        continue;
+                    }
+                    let dx = self.chip_x - pos.0;
+                    let dy = self.chip_y - pos.1;
+                    if on_trap_or_clone {
+                        newdir = mdir;
+                        let f = set_tile_dir_xy(mtile, newdir.0, newdir.1);
+                        status = self.move_monster(&mut pos, &mut newdir, f);
+                    } else {
+                        let pri = if dx.abs() <= dy.abs() {
+                            (0, if dy > 0 { 1 } else { -1 })
+                        } else {
+                            (if dx > 0 { 1 } else { -1 }, 0)
+                        };
+                        newdir = pri;
+                        let f = set_tile_dir_xy(mtile, newdir.0, newdir.1);
+                        status = self.move_monster(&mut pos, &mut newdir, f);
+                        if status == MonsterMove::Blocked {
+                            let sec = if dy.abs() >= dx.abs() {
+                                if dx != 0 { Some((dx.signum(), 0)) } else { None }
+                            } else if dy != 0 {
+                                Some((0, dy.signum()))
+                            } else {
+                                None
+                            };
+                            if let Some(d2) = sec {
+                                newdir = d2;
+                                let f2 = set_tile_dir_xy(self.monsters[i].tile, newdir.0, newdir.1);
+                                status = self.move_monster(&mut pos, &mut newdir, f2);
+                            }
+                            if status == MonsterMove::Blocked {
+                                let nt = set_tile_dir_xy(self.monsters[i].tile, pri.0, pri.1);
+                                self.upper[idx_of(pos.0, pos.1)] = nt;
+                                self.monsters[i].tile = nt;
+                            }
+                        }
+                    }
+                }
+                6 => {
+                    // Lynx Walker: Straight; if blocked, selects ONE direction from independent walker_rng (`rulecomp.html`)!
+                    newdir = mdir;
+                    let f = set_tile_dir_xy(mtile, newdir.0, newdir.1);
+                    status = self.move_monster(&mut pos, &mut newdir, f);
+                    if status == MonsterMove::Blocked && !on_trap_or_clone {
+                        newdir = match self.walker_rng.rand_int(4) {
+                            0 => (0, -1),
+                            1 => (-1, 0),
+                            2 => (0, 1),
+                            _ => (1, 0),
+                        };
+                        let f2 = set_tile_dir_xy(self.monsters[i].tile, newdir.0, newdir.1);
+                        status = self.move_monster(&mut pos, &mut newdir, f2);
+                    }
+                }
+                7 => {
+                    // Lynx Blob: Half-speed (8 subticks), picks ONE random direction from all 4 (`rulecomp.html`)
+                    if !is_half_speed_turn {
+                        i += 1;
+                        continue;
+                    }
+                    newdir = if on_trap_or_clone {
+                        mdir
+                    } else {
+                        match self.rng.rand_int(4) {
+                            0 => (0, -1),
+                            1 => (-1, 0),
+                            2 => (0, 1),
+                            _ => (1, 0),
+                        }
+                    };
+                    let f = set_tile_dir_xy(mtile, newdir.0, newdir.1);
+                    status = self.move_monster(&mut pos, &mut newdir, f);
+                }
+                8 => {
+                    // Paramecium: Right, Straight, Left, Back
+                    let cands = if on_trap_or_clone {
+                        vec![mdir]
+                    } else {
+                        vec![
+                            turn_right_xy(mdir.0, mdir.1),
+                            mdir,
+                            turn_left_xy(mdir.0, mdir.1),
+                            (-mdir.0, -mdir.1),
+                        ]
+                    };
+                    for cand in cands {
+                        newdir = cand;
+                        let f = set_tile_dir_xy(self.monsters[i].tile, newdir.0, newdir.1);
+                        status = self.move_monster(&mut pos, &mut newdir, f);
+                        if status != MonsterMove::Blocked {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if status != MonsterMove::Blocked {
+                let prev_i = i;
+                self.finish_monster_step(&mut i, &mut len, status, pos, newdir);
+                if status == MonsterMove::Alive && prev_i < self.monsters.len() {
+                    self.monsters[prev_i].rem_ticks = if species == 5 || species == 7 {
+                        8
+                    } else {
+                        4
+                    };
+                }
+                // Clear any Lynx bomb/water 6-tick hazard cooldown if a monster stepped onto that tile
+                if status == MonsterMove::Alive {
+                    self.lynx_hazard_cooldowns
+                        .retain(|&(hx, hy, _)| !(hx == pos.0 && hy == pos.1));
+                }
+            }
+            i += 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2675,15 +3440,69 @@ mod tests {
         // Even if press_trap_button fired earlier, if (5,5) is uncovered, Amiga trap stays CLOSED!
         game_amiga.press_trap_button(5, 5);
         game_amiga.chip_has_moved = false;
-        game_amiga.chip_cooldown = 0;
+        game_amiga.lynx_chip_rem = 0;
         game_amiga.input_direction(Dir::East);
         assert_eq!((game_amiga.chip_x, game_amiga.chip_y), (3, 2), "Amiga trap must close when button uncovered");
 
         // Place a Block on brown button (5,5) -> Amiga trap immediately opens!
         game_amiga.upper[idx_of(5, 5)] = tile::BLOCK;
         game_amiga.chip_has_moved = false;
-        game_amiga.chip_cooldown = 0;
+        game_amiga.lynx_chip_rem = 0;
         game_amiga.input_direction(Dir::East);
         assert_eq!(game_amiga.autopsy, Autopsy::LevelComplete);
+    }
+
+    #[test]
+    fn test_lynx_4subtick_block_slap_clockwise_rff_and_fire_wall() {
+        let mut lvl = LevelData::default();
+        lvl.upper[idx_of(5, 5)] = tile::CHIP_E;
+        // Block sitting on top of lethal FIRE at (5, 6)!
+        lvl.upper[idx_of(5, 6)] = tile::BLOCK;
+        lvl.lower[idx_of(5, 6)] = tile::FIRE;
+        // Random force floor at (8, 5)
+        lvl.upper[idx_of(8, 5)] = tile::FORCE_RANDOM;
+        // Glider facing East toward Fire at (2, 10) -> (3, 10)
+        lvl.upper[idx_of(2, 10)] = tile::GLIDER_E;
+        lvl.upper[idx_of(3, 10)] = tile::FIRE;
+        lvl.upper[idx_of(2, 9)] = tile::BLUE_KEY;
+        lvl.initial_monsters.push((2, 10));
+
+        let mut game = MsccGame::new(1);
+        game.ruleset = Ruleset::AmigaLynx;
+        game.load_level(&lvl);
+
+        // 1. Diagonal Block Slap (primary East, secondary South):
+        //    Chip slaps the Block off (5,6) onto (5,7) AND steps safely East to (6,5) without burning on (5,6)!
+        game.input_diagonal(Dir::East, Dir::South);
+        assert_eq!(game.autopsy, Autopsy::Alive);
+        assert_eq!((game.chip_x, game.chip_y), (6, 5));
+        assert_eq!(game.upper[idx_of(5, 6)], tile::FIRE);
+        assert_eq!(game.upper[idx_of(5, 7)], tile::BLOCK);
+        assert_eq!(game.lynx_chip_rem, 4, "normal Lynx move takes 4 subticks");
+
+        // Advance 4 subticks (200ms):
+        // - Glider at (2,10) treats Fire at (3,10) as a wall under Lynx, turns Left (North) onto BlueKey (2,9),
+        //   and destroys the BlueKey underneath it!
+        for _ in 0..4 {
+            game.step_20hz_subtick();
+        }
+        assert_eq!(game.lynx_chip_rem, 0);
+        assert_eq!(game.monsters.len(), 1, "Glider must not burn in Fire under Lynx");
+        assert_eq!((game.monsters[0].x, game.monsters[0].y), (2, 9));
+        assert_eq!(
+            game.lower[idx_of(2, 9)],
+            tile::FLOOR,
+            "Monster crossing BlueKey destroys it under Lynx"
+        );
+
+        // 2. Lynx Random Force Floor cycles clockwise starting East -> South -> West -> North!
+        game.input_direction(Dir::East); // (6,5) -> (7,5)
+        for _ in 0..4 {
+            game.step_20hz_subtick();
+        }
+        game.input_direction(Dir::East); // (7,5) -> (8,5) FORCE_RANDOM (first use -> pushes East!)
+        assert!(game.is_sliding);
+        assert_eq!(game.slide_dir, (1, 0), "first Lynx RFF push must be East");
+        assert_eq!(game.lynx_chip_rem, 2, "entering Force Floor moves at double speed (2 subticks)");
     }
 }

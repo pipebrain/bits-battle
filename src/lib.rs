@@ -1,5 +1,5 @@
-//! `bits-battle`: Pure-Rust WebGPU + WebAssembly 3D / HD-2D Engine ("Bit's Battle"),
-//! 100% compatible with classic MSCC (`CHIPS.EXE`) tick rules and `.DAT` / `.CCL` levelsets.
+//! `bits-battle`: Pure-Rust WebGPU + WebAssembly 3D / HD-2D / Win95 / Amiga Engine ("Bit's Battle"),
+//! compatible with MSCC (`CHIPS.EXE`) & 4-Subtick Atari Lynx rulesets, `.DAT`/`.CCL` packs, and `.TWS` solution replays.
 
 pub mod assets;
 pub mod dat_parser;
@@ -8,10 +8,11 @@ pub mod mscc;
 pub mod physics_fx;
 pub mod renderer;
 pub mod tiles;
+pub mod tws;
 pub mod win95_res;
 
 #[cfg(target_arch = "wasm32")]
-use crate::dat_parser::LevelSet;
+use crate::dat_parser::{LevelSet, PackRuleset};
 #[cfg(target_arch = "wasm32")]
 use crate::levels::build_showcase_levelset;
 #[cfg(target_arch = "wasm32")]
@@ -23,6 +24,10 @@ use crate::renderer::{CameraMode, EditionMode, WgpuRenderer};
 #[cfg(target_arch = "wasm32")]
 use crate::tiles::Autopsy;
 use crate::tiles::Dir;
+#[cfg(target_arch = "wasm32")]
+use crate::tws::{
+    TwsMoveAction, TwsRecorder, TwsReplayPlayer, TwsSet, verify_solution_headless,
+};
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
@@ -42,12 +47,17 @@ pub struct BitsBattleEngine {
     queued_sfx: Vec<u8>,
     win95_digits: Option<(u32, u32, Vec<u8>)>,
     win95_infownd: Option<(u32, u32, Vec<u8>)>,
+    tws_set: TwsSet,
+    recorder: TwsRecorder,
+    replay_player: Option<TwsReplayPlayer>,
+    held_primary: Option<Dir>,
+    held_secondary: Option<Dir>,
 }
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 impl BitsBattleEngine {
-    /// Asynchronously initialize the WebGPU adapter, device, 128-layer HD PBR texture arrays,
+    /// Asynchronously initialize the WebGPU adapter, device, 128-layer HD PBR + Win95 + Amiga texture arrays,
     /// WGSL pipelines, and built-in 6-level Bit's Battle 3D Showcase Pack on the target `<canvas>`.
     pub async fn create(
         canvas: web_sys::HtmlCanvasElement,
@@ -65,6 +75,13 @@ impl BitsBattleEngine {
             .map_err(|e| JsValue::from_str(&e))?;
 
         game.load_level(&levelset.levels[0]);
+        let recorder = TwsRecorder::new_for_game(&game);
+        let tws_set = TwsSet {
+            ruleset: game.ruleset,
+            recent_level: game.level_number,
+            set_name: Some(levelset.name.clone()),
+            solutions: Vec::new(),
+        };
         fx.reset_for_level(
             game.chip_x,
             game.chip_y,
@@ -84,13 +101,20 @@ impl BitsBattleEngine {
             queued_sfx: Vec::with_capacity(16),
             win95_digits: None,
             win95_infownd: None,
+            tws_set,
+            recorder,
+            replay_player: None,
+            held_primary: None,
+            held_secondary: None,
         })
     }
 
     fn sync_glide_cadence(&mut self) {
         if self.renderer.settings.edition == EditionMode::Amiga {
-            let t = self.game.ruleset.tick_seconds();
-            self.fx.set_glide_cadence(2.0 * t, t);
+            self.fx.set_glide_cadence(
+                self.game.ruleset.walk_duration_seconds(),
+                self.game.ruleset.tick_seconds(),
+            );
         } else {
             self.fx.set_glide_cadence(0.10, 0.055);
         }
@@ -120,22 +144,86 @@ impl BitsBattleEngine {
         }
     }
 
+    fn apply_recorded_input(&mut self, primary: Dir, secondary: Option<Dir>) {
+        if self.game.paused || self.game.autopsy != Autopsy::Alive {
+            return;
+        }
+        if let Some(sec) = secondary
+            && self.game.ruleset == Ruleset::AmigaLynx
+            && sec != primary
+            && sec != primary.turn_around()
+        {
+            self.recorder
+                .record(self.game.tws_tick, TwsMoveAction::Diagonal(primary, sec));
+            self.game.input_diagonal(primary, sec);
+        } else {
+            self.recorder
+                .record(self.game.tws_tick, TwsMoveAction::Dir(primary));
+            self.game.input_direction(primary);
+        }
+        self.check_finalize_recording();
+    }
+
+    fn check_finalize_recording(&mut self) {
+        if self.replay_player.is_none()
+            && !self.recorder.finalized
+            && self.game.autopsy == Autopsy::LevelComplete
+        {
+            let sol = self.recorder.finalize(self.game.tws_tick);
+            if self.tws_set.ruleset != self.game.ruleset && self.tws_set.solutions.is_empty() {
+                self.tws_set.ruleset = self.game.ruleset;
+            }
+            if self.tws_set.ruleset == self.game.ruleset {
+                self.tws_set.upsert_solution(sol);
+            }
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         self.renderer.resize(width, height);
     }
 
-    /// Step deterministic simulation ticks (`110ms` Win95 MS or `100ms` Amiga/Lynx),
-    /// update 60fps wave/particle/debris/glide animations, and submit the WebGPU frame.
+    /// Step deterministic `20 Hz` subticks (`55ms` half-`DoTick` in Win95 MS; `50ms` frame in 4-subtick Lynx),
+    /// drive `.TWS` recording or visual replay playback, update 60fps physics/FX, and render WebGPU frame.
     pub fn tick_and_render(&mut self, dt_seconds: f32) {
         let dt = dt_seconds.clamp(0.0, 0.10);
-        let tick_sec = self.game.ruleset.tick_seconds();
+        let subtick_sec = self.game.ruleset.subtick_seconds();
+        let replay_speed = self
+            .replay_player
+            .as_ref()
+            .filter(|p| p.active)
+            .map(|p| p.speed_multiplier)
+            .unwrap_or(1.0);
 
         if !self.game.paused && self.game.has_started_moving && self.game.autopsy == Autopsy::Alive
         {
-            self.tick_accum = (self.tick_accum + dt).min(0.33);
-            while self.tick_accum >= tick_sec {
-                self.tick_accum -= tick_sec;
-                self.game.step_tick();
+            self.tick_accum = (self.tick_accum + dt * replay_speed).min(0.45);
+            while self.tick_accum >= subtick_sec && self.game.autopsy == Autopsy::Alive {
+                self.tick_accum -= subtick_sec;
+                self.game.step_20hz_subtick();
+
+                if let Some(player) = self.replay_player.as_mut() {
+                    if player.active && self.game.autopsy == Autopsy::Alive {
+                        player.dispatch_moves_for_current_tick(&mut self.game);
+                    }
+                    if self.game.autopsy != Autopsy::Alive {
+                        player.active = false;
+                    }
+                } else if self.game.autopsy == Autopsy::Alive
+                    && let Some(hdir) = self.held_primary
+                    && !self.game.chip_has_moved
+                {
+                    let allow = if self.game.is_sliding {
+                        hdir.delta() != self.game.slide_dir
+                    } else {
+                        true
+                    };
+                    if allow {
+                        self.apply_recorded_input(hdir, self.held_secondary);
+                    }
+                }
+
+                self.check_finalize_recording();
             }
         }
 
@@ -150,7 +238,7 @@ impl BitsBattleEngine {
 
         let (cx, cz, _) = self.fx.chip_move.current_pos();
         self.fx
-            .update(dt, &self.game.upper, &self.game.lower, cx, cz);
+            .update(dt * replay_speed.min(2.5), &self.game.upper, &self.game.lower, cx, cz);
         self.renderer.render(dt, &self.game, &self.fx);
     }
 
@@ -159,19 +247,39 @@ impl BitsBattleEngine {
     }
 
     /// `dir_code`: `0 = Up/North`, `1 = Left/West`, `2 = Down/South`, `3 = Right/East`.
-    /// When `camera_relative` is true in 3D mode, maps D-pad / WASD relative to the active 3D camera yaw!
     pub fn press_dir(&mut self, dir_code: u8, camera_relative: bool) {
+        if self.replay_player.is_some() {
+            return;
+        }
         let mapped = self.map_input_dir(dir_code, camera_relative);
-        self.game.input_direction(mapped);
+        self.apply_recorded_input(mapped, self.held_secondary);
     }
 
-    /// Update continuous held direction (`dir_code < 0` clears held state; `0..=3` holds direction).
+    /// Single-direction held update (`dir_code < 0` clears held state).
     pub fn set_held_dir(&mut self, dir_code: i32, camera_relative: bool) {
-        if dir_code < 0 {
-            self.game.set_held_direction(None);
+        self.set_held_dirs(dir_code, -1, camera_relative);
+    }
+
+    /// Two-key held update supporting subordinate perpendicular key for Atari Lynx Block Slapping!
+    pub fn set_held_dirs(&mut self, primary_code: i32, secondary_code: i32, camera_relative: bool) {
+        if self.replay_player.is_some() {
+            self.held_primary = None;
+            self.held_secondary = None;
+            return;
+        }
+        self.held_primary = if primary_code < 0 {
+            None
         } else {
-            let mapped = self.map_input_dir(dir_code as u8, camera_relative);
-            self.game.set_held_direction(Some(mapped));
+            Some(self.map_input_dir(primary_code as u8, camera_relative))
+        };
+        self.held_secondary = if secondary_code < 0 {
+            None
+        } else {
+            Some(self.map_input_dir(secondary_code as u8, camera_relative))
+        };
+        if self.held_primary.is_some() {
+            self.game.level_placard_visible = false;
+            self.game.has_started_moving = true;
         }
     }
 
@@ -193,11 +301,20 @@ impl BitsBattleEngine {
         self.renderer.settings.edition as u8
     }
 
-    /// Switch simulation ruleset: `0 = Win95 MS (CHIPS.EXE)`, `1 = Amiga / Lynx`.
+    /// Switch simulation ruleset: `0 = Win95 MS (CHIPS.EXE)`, `1 = 4-Subtick Atari Lynx / Amiga`.
     pub fn set_ruleset(&mut self, ruleset: u8) {
-        self.game.ruleset = Ruleset::from_u8(ruleset);
-        self.tick_accum = 0.0;
-        self.sync_glide_cadence();
+        let next = Ruleset::from_u8(ruleset);
+        if self.game.ruleset != next {
+            self.game.ruleset = next;
+            self.tick_accum = 0.0;
+            self.sync_glide_cadence();
+            if self.tws_set.solutions.is_empty() {
+                self.tws_set.ruleset = next;
+            }
+            // Restart current level cleanly under the new simulation ruleset if mid-play
+            let idx = self.current_index;
+            self.load_level(idx);
+        }
     }
 
     pub fn get_ruleset(&self) -> u8 {
@@ -240,9 +357,18 @@ impl BitsBattleEngine {
         self.win95_infownd.take().map(|(_, _, rgba)| rgba)
     }
 
-    /// Unproject a canvas tap (`ndc_x, ndc_y` in `[-1, 1]`) onto the 3D board plane for tap-to-walk!
+    /// Unproject a canvas tap (`ndc_x, ndc_y` in `[-1, 1]`) onto the board plane for tap-to-walk!
     pub fn tap_canvas(&mut self, ndc_x: f32, ndc_y: f32) -> bool {
+        if self.replay_player.is_some() {
+            return false;
+        }
         if let Some((tx, ty)) = self.renderer.pick_board_tile(ndc_x, ndc_y) {
+            let dx = tx - self.game.chip_x;
+            let dy = ty - self.game.chip_y;
+            if (-9..=9).contains(&dx) && (-9..=9).contains(&dy) {
+                self.recorder
+                    .record(self.game.tws_tick, TwsMoveAction::MouseRel { dx, dy });
+            }
             self.game.input_target_tile(tx, ty);
             true
         } else {
@@ -254,9 +380,13 @@ impl BitsBattleEngine {
         if index >= self.levelset.levels.len() {
             return false;
         }
+        self.replay_player = None;
+        self.held_primary = None;
+        self.held_secondary = None;
         self.current_index = index;
         self.tick_accum = 0.0;
         self.game.load_level(&self.levelset.levels[index]);
+        self.recorder = TwsRecorder::new_for_game(&self.game);
         self.fx.reset_for_level(
             self.game.chip_x,
             self.game.chip_y,
@@ -289,10 +419,23 @@ impl BitsBattleEngine {
         }
     }
 
-    /// Load an external `CHIPS.DAT` or `.CCL` levelset binary directly in WebAssembly!
+    /// Load an external `CHIPS.DAT` or `.CCL` levelset (`0x0002AAAC` MS or `0x0003AAAC` Lynx)
+    /// and automatically switch to its header-specified ruleset!
     pub fn load_dat_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<usize, JsValue> {
         let parsed = LevelSet::from_bytes(name, bytes).map_err(|e| JsValue::from_str(&e))?;
+        let auto_ruleset = match parsed.preferred_ruleset() {
+            PackRuleset::Lynx => Ruleset::AmigaLynx,
+            PackRuleset::Ms => Ruleset::MsWin95,
+        };
         let count = parsed.levels.len();
+        self.game.ruleset = auto_ruleset;
+        self.sync_glide_cadence();
+        self.tws_set = TwsSet {
+            ruleset: auto_ruleset,
+            recent_level: 1,
+            set_name: Some(name.to_string()),
+            solutions: Vec::new(),
+        };
         self.levelset = parsed;
         self.load_level(0);
         Ok(count)
@@ -301,13 +444,128 @@ impl BitsBattleEngine {
     /// Reload the built-in 6-level 3D HD Showcase Pack.
     pub fn load_builtin_showcase(&mut self) -> usize {
         self.levelset = build_showcase_levelset();
+        self.tws_set = TwsSet {
+            ruleset: self.game.ruleset,
+            recent_level: 1,
+            set_name: Some(self.levelset.name.clone()),
+            solutions: Vec::new(),
+        };
         self.load_level(0);
         self.levelset.levels.len()
     }
 
-    /// Export active levelset as standard `.CCL` / `CHIPS.DAT` binary bytes.
+    /// Export active levelset as standard `.CCL` / `CHIPS.DAT` binary bytes (preserving MS or Lynx header).
     pub fn export_levelset_bytes(&self) -> Vec<u8> {
-        self.levelset.to_bytes()
+        let mut copy = self.levelset.clone();
+        copy.magic = match self.game.ruleset {
+            Ruleset::MsWin95 => crate::dat_parser::MAGIC_MSCC,
+            Ruleset::AmigaLynx => crate::dat_parser::MAGIC_LYNX,
+        };
+        copy.to_bytes()
+    }
+
+    // ========================================================================
+    // .TWS Solution Replay Import, Export, Live Visual Playback & Verification
+    // ========================================================================
+
+    /// Load an external Tile World `.TWS` solution file, align ruleset, and return metadata JSON.
+    pub fn load_tws_bytes(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
+        let parsed = TwsSet::from_bytes(bytes).map_err(|e| JsValue::from_str(&e))?;
+        let count = parsed.solutions.len();
+        let rs_num = parsed.ruleset as u8;
+        let sname = escape_json(parsed.set_name.as_deref().unwrap_or(""));
+        self.game.ruleset = parsed.ruleset;
+        self.sync_glide_cadence();
+        self.tws_set = parsed;
+        let idx = self.current_index;
+        self.load_level(idx);
+        Ok(format!(
+            "{{\"solutions\":{count},\"ruleset\":{rs_num},\"setName\":\"{sname}\"}}"
+        ))
+    }
+
+    /// Export all recorded + imported solutions for the active pack as a standard `.TWS` binary!
+    pub fn export_tws_bytes(&self) -> Vec<u8> {
+        self.tws_set.to_bytes()
+    }
+
+    /// Start visual `.TWS` replay playback on `level_index` (`speed` e.g. `1.0`, `2.0`, `4.0`).
+    pub fn start_replay(&mut self, level_index: usize, speed: f32) -> bool {
+        if level_index >= self.levelset.levels.len() {
+            return false;
+        }
+        let Some(sol) = self
+            .tws_set
+            .find_for_level(&self.levelset.levels[level_index])
+            .cloned()
+        else {
+            return false;
+        };
+        self.current_index = level_index;
+        self.held_primary = None;
+        self.held_secondary = None;
+        self.tick_accum = 0.0;
+        self.game.ruleset = self.tws_set.ruleset;
+        self.sync_glide_cadence();
+
+        let mut player =
+            TwsReplayPlayer::start(&mut self.game, &self.levelset.levels[level_index], sol);
+        player.speed_multiplier = speed.clamp(0.25, 8.0);
+        self.fx.reset_for_level(
+            self.game.chip_x,
+            self.game.chip_y,
+            self.game.chip_dir,
+            &self.game.upper,
+            &self.game.lower,
+        );
+        // Process any tick-0 move FX immediately
+        let (fx_events, sfx_events) = self.game.take_events();
+        for s in sfx_events {
+            self.queued_sfx.push(s as u8);
+        }
+        if !fx_events.is_empty() {
+            self.fx
+                .process_events(&fx_events, &self.game.upper, &self.game.lower);
+        }
+        self.renderer.snap_camera_to_chip(&self.fx);
+        self.replay_player = Some(player);
+        true
+    }
+
+    pub fn stop_replay(&mut self) {
+        if self.replay_player.is_some() {
+            self.replay_player = None;
+            let idx = self.current_index;
+            self.load_level(idx);
+        }
+    }
+
+    pub fn set_replay_speed(&mut self, speed: f32) {
+        if let Some(p) = self.replay_player.as_mut() {
+            p.speed_multiplier = speed.clamp(0.25, 8.0);
+        }
+    }
+
+    /// Headlessly verify all loaded `.TWS` solutions against the active levelset!
+    pub fn verify_loaded_tws_json(&self) -> String {
+        let mut matched = 0usize;
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+
+        for lvl in &self.levelset.levels {
+            if let Some(sol) = self.tws_set.find_for_level(lvl) {
+                matched += 1;
+                if verify_solution_headless(lvl, self.tws_set.ruleset, sol).is_ok() {
+                    passed += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+        }
+        format!(
+            "{{\"matched\":{matched},\"passed\":{passed},\"failed\":{failed},\"ruleset\":{}}}",
+            self.tws_set.ruleset as u8
+        )
     }
 
     pub fn set_camera_mode(&mut self, mode: u8) {
@@ -360,11 +618,28 @@ impl BitsBattleEngine {
             String::new()
         };
         let pw = escape_json(&g.level_password);
+        let cur_sol = self
+            .levelset
+            .levels
+            .get(self.current_index)
+            .and_then(|lvl| self.tws_set.find_for_level(lvl));
+        let has_sol = cur_sol.is_some();
+        let best_ticks = cur_sol.map(|s| s.total_ticks).unwrap_or(0);
+        let (replay_active, replay_speed, replay_total_ticks) = match &self.replay_player {
+            Some(p) if p.active => (true, p.speed_multiplier, p.solution.total_ticks),
+            Some(p) => (false, p.speed_multiplier, p.solution.total_ticks),
+            None => (false, 1.0, 0),
+        };
+        let pack_rs = match self.levelset.preferred_ruleset() {
+            PackRuleset::Lynx => 1u8,
+            PackRuleset::Ms => 0u8,
+        };
 
         format!(
             concat!(
                 "{{",
                 "\"pack\":\"{}\",",
+                "\"packRuleset\":{},",
                 "\"levelIndex\":{},",
                 "\"levelNumber\":{},",
                 "\"totalLevels\":{},",
@@ -374,6 +649,7 @@ impl BitsBattleEngine {
                 "\"time\":{},",
                 "\"untimed\":{},",
                 "\"steps\":{},",
+                "\"twsTick\":{},",
                 "\"status\":{},",
                 "\"statusMessage\":\"{}\",",
                 "\"hintVisible\":{},",
@@ -389,6 +665,12 @@ impl BitsBattleEngine {
                 "\"levelBonus\":{},",
                 "\"timeBonus\":{},",
                 "\"totalScore\":{},",
+                "\"hasSolution\":{},",
+                "\"bestTicks\":{},",
+                "\"solvedCount\":{},",
+                "\"replayActive\":{},",
+                "\"replaySpeed\":{:.2},",
+                "\"replayTotalTicks\":{},",
                 "\"keys\":[{},{},{},{}],",
                 "\"boots\":[{},{},{},{}],",
                 "\"particles\":{},",
@@ -397,6 +679,7 @@ impl BitsBattleEngine {
                 "}}"
             ),
             pack,
+            pack_rs,
             self.current_index,
             g.level_number,
             self.levelset.levels.len(),
@@ -406,6 +689,7 @@ impl BitsBattleEngine {
             g.time_remaining,
             g.initial_time_limit == 0,
             g.step_count,
+            g.tws_tick,
             status,
             status_msg,
             g.hint_visible,
@@ -421,6 +705,12 @@ impl BitsBattleEngine {
             g.last_level_bonus,
             g.last_time_bonus,
             g.total_score,
+            has_sol,
+            best_ticks,
+            self.tws_set.solutions.len(),
+            replay_active,
+            replay_speed,
+            replay_total_ticks,
             inv.blue_keys,
             inv.red_keys,
             inv.green_keys,
@@ -441,14 +731,19 @@ impl BitsBattleEngine {
             if i > 0 {
                 out.push(',');
             }
+            let sol = self.tws_set.find_for_level(lvl);
+            let solved = sol.is_some();
+            let best_ticks = sol.map(|s| s.total_ticks).unwrap_or(0);
             out.push_str(&format!(
-                "{{\"index\":{},\"number\":{},\"title\":\"{}\",\"password\":\"{}\",\"chips\":{},\"time\":{}}}",
+                "{{\"index\":{},\"number\":{},\"title\":\"{}\",\"password\":\"{}\",\"chips\":{},\"time\":{},\"solved\":{},\"bestTicks\":{}}}",
                 i,
                 lvl.number,
                 escape_json(&lvl.title),
                 escape_json(&lvl.password),
                 lvl.chips_required,
-                lvl.time_limit
+                lvl.time_limit,
+                solved,
+                best_ticks,
             ));
         }
         out.push(']');
