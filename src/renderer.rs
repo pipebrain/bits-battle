@@ -12,12 +12,36 @@ use crate::physics_fx::{FLUID_SUB, MAX_PARTICLES, ParticleKind, PhysicsFxWorld};
 use crate::tiles::{
     Dir, MonsterKind, is_boot, is_chip, is_key, is_monster, is_swimming_chip, monster_kind, tile,
 };
+use crate::win95_res::{
+    LAYER_AMIGA_BLOCK_TRANS, LAYER_AMIGA_EXIT_F1, LAYER_AMIGA_FIRE_F1, LAYER_AMIGA_FIRE_F2,
+    LAYER_AMIGA_FIRE_F3, LAYER_AMIGA_SWIM_E, LAYER_AMIGA_SWIM_N, LAYER_AMIGA_SWIM_S,
+    LAYER_AMIGA_SWIM_W, LAYER_AMIGA_TELE_F1, LAYER_AMIGA_WATER_F1, LAYER_AMIGA_WATER_F2,
+    LAYER_AMIGA_WATER_F3, generate_amiga_ocs_atlas, generate_cleanroom_win95_atlas,
+};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MAX_WORLD_VERTS: usize = 131_072;
 const MAX_LIGHTS: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EditionMode {
+    Modern3D = 0,
+    Win95 = 1,
+    Amiga = 2,
+}
+
+impl EditionMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => EditionMode::Win95,
+            2 => EditionMode::Amiga,
+            _ => EditionMode::Modern3D,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -41,6 +65,7 @@ impl CameraMode {
 
 #[derive(Debug, Clone, Copy)]
 pub struct RenderSettings {
+    pub edition: EditionMode,
     pub camera_mode: CameraMode,
     pub zoom: f32,        // 0.5 .. 2.2
     pub orbit_yaw: f32,   // radians offset in Diorama / Chase
@@ -54,6 +79,7 @@ pub struct RenderSettings {
 impl Default for RenderSettings {
     fn default() -> Self {
         Self {
+            edition: EditionMode::Modern3D,
             camera_mode: CameraMode::Diorama,
             zoom: 1.0,
             orbit_yaw: 0.0,
@@ -148,11 +174,16 @@ pub struct WgpuRenderer {
 
     scene_buf: wgpu::Buffer,
     scene_bind_group: wgpu::BindGroup,
+    win95_albedo_tex: wgpu::Texture,
+    win95_bind_group: wgpu::BindGroup,
+    amiga_bind_group: wgpu::BindGroup,
+    pub win95_has_authentic_assets: bool,
 
     opaque_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     sprite_pipeline: wgpu::RenderPipeline,
     decal_pipeline: wgpu::RenderPipeline,
+    retro_2d_pipeline: wgpu::RenderPipeline,
     smoke_particle_pipeline: wgpu::RenderPipeline,
     glow_particle_pipeline: wgpu::RenderPipeline,
 
@@ -331,6 +362,56 @@ impl WgpuRenderer {
             ..Default::default()
         });
 
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("chips-retro-nearest-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        // Clean-room Win95 32x32 VGA & Amiga 32x32 OCS/ECS pixel atlases (Win95 hot-swappable with CHIPS.EXE!)
+        let win95_atlas = generate_cleanroom_win95_atlas();
+        let amiga_atlas = generate_amiga_ocs_atlas();
+
+        let create_albedo_array = |label: &str, data: &[u8]| -> wgpu::Texture {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: tex_extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(atlas.width * 4),
+                    rows_per_image: Some(atlas.height),
+                },
+                tex_extent,
+            );
+            tex
+        };
+
+        let win95_albedo_tex = create_albedo_array("chips-win95-albedo-array", &win95_atlas.albedo);
+        let win95_albedo_view = win95_albedo_tex.create_view(&array_view_desc);
+        let amiga_albedo_tex = create_albedo_array("chips-amiga-albedo-array", &amiga_atlas.albedo);
+        let amiga_albedo_view = amiga_albedo_tex.create_view(&array_view_desc);
+
         let scene_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scene-uniform-buf"),
             size: std::mem::size_of::<SceneUniforms>() as u64,
@@ -399,6 +480,52 @@ impl WgpuRenderer {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        let win95_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("win95-bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&win95_albedo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&material_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
+                },
+            ],
+        });
+
+        let amiga_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("amiga-bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&amiga_albedo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&material_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
                 },
             ],
         });
@@ -488,6 +615,14 @@ impl WgpuRenderer {
             None,
             -2,
         );
+        let retro_2d_pipeline = make_world_pipeline(
+            "retro-2d-pixel-exact",
+            "fs_retro_2d",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            true,
+            None,
+            0,
+        );
 
         let make_particle_pipeline = |label: &str, fs_entry: &str, blend: wgpu::BlendState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -574,10 +709,15 @@ impl WgpuRenderer {
             depth_view,
             scene_buf,
             scene_bind_group,
+            win95_albedo_tex,
+            win95_bind_group,
+            amiga_bind_group,
+            win95_has_authentic_assets: false,
             opaque_pipeline,
             water_pipeline,
             sprite_pipeline,
             decal_pipeline,
+            retro_2d_pipeline,
             smoke_particle_pipeline,
             glow_particle_pipeline,
             world_vbuf,
@@ -617,6 +757,32 @@ impl WgpuRenderer {
         self.smooth_cam_pos = Vec3::new(cx, 8.5, cz + 6.5);
     }
 
+    /// Hot-swap the `Win95` 128-layer GPU texture array in-place with extracted `CHIPS.EXE` (`OBJ32_4`)
+    /// or standalone `OBJ32_4.BMP` bitmaps (or restore clean-room Win95 VGA fallback).
+    pub fn upload_win95_atlas(&mut self, atlas: &GeneratedAtlas, authentic: bool) {
+        let tex_extent = wgpu::Extent3d {
+            width: atlas.width,
+            height: atlas.height,
+            depth_or_array_layers: atlas.layers,
+        };
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.win95_albedo_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &atlas.albedo,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(atlas.width * 4),
+                rows_per_image: Some(atlas.height),
+            },
+            tex_extent,
+        );
+        self.win95_has_authentic_assets = authentic;
+    }
+
     /// Unproject normalized canvas coordinates `ndc_x, ndc_y in [-1..1]` onto the `y = 0` board plane.
     pub fn pick_board_tile(&self, ndc_x: f32, ndc_y: f32) -> Option<(i32, i32)> {
         let near = self.last_inv_view_proj * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
@@ -645,6 +811,11 @@ impl WgpuRenderer {
     }
 
     pub fn render(&mut self, dt: f32, game: &MsccGame, fx: &PhysicsFxWorld) {
+        if self.settings.edition != EditionMode::Modern3D {
+            self.render_retro_2d(game, fx);
+            return;
+        }
+
         let surface_tex = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex) => tex,
             wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
@@ -895,6 +1066,386 @@ impl WgpuRenderer {
 
         self.queue.submit([encoder.finish()]);
         self.queue.present(surface_tex);
+    }
+
+    /// Dedicated pixel-exact 2D `9x9` viewport render path for `EditionMode::Win95` (discrete 1:1 `CHIPS.EXE`)
+    /// and `EditionMode::Amiga` (smooth continuous pixel scrolling, linear sub-tile actor gliding,
+    /// multi-frame animated Amiga OCS/ECS tiles, and copper-bar level wipe).
+    fn render_retro_2d(&mut self, game: &MsccGame, fx: &PhysicsFxWorld) {
+        let surface_tex = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                return;
+            }
+            _ => return,
+        };
+        let frame_view = surface_tex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let is_amiga = self.settings.edition == EditionMode::Amiga;
+        let max_vp = (BOARD_SIZE - 9) as f32;
+
+        // Win95: discrete integer 9x9 viewport (`seg4.asm:484-530`).
+        // Amiga: continuous sub-tile scrolling 9x9 viewport tracking Chip's linear glide!
+        let (vp_x, vp_y) = if is_amiga {
+            let (cx, cz) = fx.chip_move.linear_pos();
+            (
+                (cx - 0.5 - 4.0).clamp(0.0, max_vp),
+                (cz - 0.5 - 4.0).clamp(0.0, max_vp),
+            )
+        } else {
+            (
+                (game.chip_x - 4).clamp(0, BOARD_SIZE as i32 - 9) as f32,
+                (game.chip_y - 4).clamp(0, BOARD_SIZE as i32 - 9) as f32,
+            )
+        };
+
+        let aspect = (self.width as f32 / self.height.max(1) as f32).max(0.25);
+        let (half_w, half_h) = if aspect >= 1.0 {
+            (4.5 * aspect, 4.5)
+        } else {
+            (4.5, 4.5 / aspect)
+        };
+        let center_x = vp_x + 4.5;
+        let center_z = vp_y + 4.5;
+
+        // Top-down 2D orthographic matrix mapping [vp_x..vp_x+9] x [vp_y..vp_y+9] to NDC [-1..1]
+        // while keeping y=0 unprojection identical for `pick_board_tile(ndc_x, ndc_y)`!
+        let view_proj = Mat4::from_cols(
+            Vec4::new(1.0 / half_w, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, -0.25, 0.0),
+            Vec4::new(0.0, -1.0 / half_h, 0.0, 0.0),
+            Vec4::new(-center_x / half_w, center_z / half_h, 0.5, 1.0),
+        );
+        self.last_inv_view_proj = view_proj.inverse();
+
+        let is_srgb_surface = matches!(
+            self.config.format,
+            wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let needs_srgb_encode = if is_srgb_surface { 0.0 } else { 1.0 };
+
+        let uniforms = SceneUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            cam_pos: [center_x, 4.0, center_z, fx.time],
+            cam_right: [1.0, 0.0, 0.0, 1.0],
+            cam_up: [0.0, 0.0, -1.0, 0.0],
+            sun_dir: [vp_x, vp_y, 9.0, needs_srgb_encode],
+            fog_color: [0.0, 0.0, 0.0, 0.0],
+            lights_pos_rad: [[0.0; 4]; MAX_LIGHTS],
+            lights_col_int: [[0.0; 4]; MAX_LIGHTS],
+        };
+        self.queue
+            .write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        self.opaque_verts.clear();
+        if is_amiga {
+            self.build_amiga_2d_verts(game, fx, vp_x, vp_y);
+        } else {
+            self.build_win95_2d_verts(game, vp_x as usize, vp_y as usize);
+        }
+
+        let vert_count = self.opaque_verts.len().min(MAX_WORLD_VERTS);
+        if vert_count > 0 {
+            self.queue.write_buffer(
+                &self.world_vbuf,
+                0,
+                bytemuck::cast_slice(&self.opaque_verts[..vert_count]),
+            );
+        }
+
+        let clear_color = if is_amiga {
+            wgpu::Color {
+                r: 0.055,
+                g: 0.075,
+                b: 0.125,
+                a: 1.0,
+            }
+        } else {
+            // Win95 sunken viewport border dark gray
+            wgpu::Color {
+                r: 0.502,
+                g: 0.502,
+                b: 0.502,
+                a: 1.0,
+            }
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("retro-2d-encoder"),
+            });
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("retro-2d-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &frame_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            let bg = if is_amiga {
+                &self.amiga_bind_group
+            } else {
+                &self.win95_bind_group
+            };
+            rpass.set_bind_group(0, bg, &[]);
+            if vert_count > 0 {
+                rpass.set_pipeline(&self.retro_2d_pipeline);
+                rpass.set_vertex_buffer(0, self.world_vbuf.slice(..));
+                rpass.draw(0..vert_count as u32, 0..1);
+            }
+        }
+
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(surface_tex);
+    }
+
+    /// Exact `seg2.asm:DrawTile` 1:1 discrete Win95 9x9 tile compositor.
+    fn build_win95_2d_verts(&mut self, game: &MsccGame, vp_x: usize, vp_y: usize) {
+        let white = [1.0, 1.0, 1.0, 1.0];
+        let end_x = (vp_x + 9).min(BOARD_SIZE);
+        let end_y = (vp_y + 9).min(BOARD_SIZE);
+
+        for ty in vp_y..end_y {
+            for tx in vp_x..end_x {
+                let idx = ty * BOARD_SIZE + tx;
+                let u = game.upper[idx];
+                let l = game.lower[idx];
+                let x0 = tx as f32;
+                let z0 = ty as f32;
+
+                if (tile::FIRST_TRANSPARENT..=tile::LAST_TRANSPARENT).contains(&u) {
+                    push_retro_quad(&mut self.opaque_verts, x0, z0, 1.0, 1.0, 0.0, l as u32, 0, white);
+                    push_retro_quad(&mut self.opaque_verts, x0, z0, 1.0, 1.0, 0.2, u as u32, 0, white);
+                } else {
+                    push_retro_quad(&mut self.opaque_verts, x0, z0, 1.0, 1.0, 0.0, u as u32, 0, white);
+                }
+            }
+        }
+    }
+
+    /// Smooth-scrolling 9x9 Amiga OCS/ECS compositor with sub-tile actor gliding,
+    /// multi-frame animated water/fire/exit/teleport tiles, and copper-blind level wipe.
+    fn build_amiga_2d_verts(&mut self, game: &MsccGame, fx: &PhysicsFxWorld, vp_x: f32, vp_y: f32) {
+        let white = [1.0, 1.0, 1.0, 1.0];
+        let anim_tick = (fx.time * 7.5) as usize;
+
+        let min_tx = (vp_x.floor() as i32 - 1).max(0) as usize;
+        let max_tx = ((vp_x + 9.0).ceil() as i32).min(BOARD_SIZE as i32 - 1) as usize;
+        let min_ty = (vp_y.floor() as i32 - 1).max(0) as usize;
+        let max_ty = ((vp_y + 9.0).ceil() as i32).min(BOARD_SIZE as i32 - 1) as usize;
+
+        // 1. Static Board & Animated Environment Tiles
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                let idx = ty * BOARD_SIZE + tx;
+                let u = game.upper[idx];
+                let l = game.lower[idx];
+                let x0 = tx as f32;
+                let z0 = ty as f32;
+
+                if is_chip(u) {
+                    let fl = amiga_anim_layer(l, anim_tick, tx, ty);
+                    push_retro_quad(&mut self.opaque_verts, x0, z0, 1.0, 1.0, 0.0, fl, 0, white);
+                } else if is_monster(u) {
+                    let fl = amiga_anim_layer(l, anim_tick, tx, ty);
+                    push_retro_quad(&mut self.opaque_verts, x0, z0, 1.0, 1.0, 0.0, fl, 0, white);
+                    let is_active = game
+                        .monsters
+                        .iter()
+                        .any(|m| m.x == tx as i32 && m.y == ty as i32);
+                    if !is_active {
+                        // Inert template monster inside a Clone Machine
+                        push_retro_quad(
+                            &mut self.opaque_verts,
+                            x0,
+                            z0,
+                            1.0,
+                            1.0,
+                            0.15,
+                            u as u32,
+                            0,
+                            white,
+                        );
+                    }
+                } else if u == tile::BLOCK {
+                    let fl = amiga_anim_layer(l, anim_tick, tx, ty);
+                    push_retro_quad(&mut self.opaque_verts, x0, z0, 1.0, 1.0, 0.0, fl, 0, white);
+                    let is_gliding = fx.block_anims.iter().any(|b| {
+                        b.dest_x == tx as i32 && b.dest_y == ty as i32 && b.mv.progress < 1.0
+                    });
+                    if !is_gliding {
+                        push_retro_quad(
+                            &mut self.opaque_verts,
+                            x0,
+                            z0,
+                            1.0,
+                            1.0,
+                            0.20,
+                            LAYER_AMIGA_BLOCK_TRANS as u32,
+                            0,
+                            white,
+                        );
+                    }
+                } else if (tile::FIRST_TRANSPARENT..=tile::LAST_TRANSPARENT).contains(&u) {
+                    let fl = amiga_anim_layer(l, anim_tick, tx, ty);
+                    push_retro_quad(&mut self.opaque_verts, x0, z0, 1.0, 1.0, 0.0, fl, 0, white);
+                    push_retro_quad(
+                        &mut self.opaque_verts,
+                        x0,
+                        z0,
+                        1.0,
+                        1.0,
+                        0.15,
+                        u as u32,
+                        0,
+                        white,
+                    );
+                } else {
+                    let ul = amiga_anim_layer(u, anim_tick, tx, ty);
+                    push_retro_quad(&mut self.opaque_verts, x0, z0, 1.0, 1.0, 0.0, ul, 0, white);
+                }
+            }
+        }
+
+        // 2. Gliding Blocks (`0.0 -> 1.0` linear constant-speed sub-tile push/slide)
+        for b in &fx.block_anims {
+            if b.mv.progress < 1.0
+                && (0..BOARD_SIZE as i32).contains(&b.dest_x)
+                && (0..BOARD_SIZE as i32).contains(&b.dest_y)
+            {
+                let didx = b.dest_y as usize * BOARD_SIZE + b.dest_x as usize;
+                if game.upper[didx] == tile::BLOCK {
+                    let (bx, bz) = b.mv.linear_pos();
+                    push_retro_quad(
+                        &mut self.opaque_verts,
+                        bx - 0.5,
+                        bz - 0.5,
+                        1.0,
+                        1.0,
+                        0.25,
+                        LAYER_AMIGA_BLOCK_TRANS as u32,
+                        0,
+                        white,
+                    );
+                }
+            }
+        }
+
+        // 3. Gliding Monsters
+        for m in &game.monsters {
+            let (mx, mz) = fx
+                .monster_moves
+                .iter()
+                .find(|(id, _)| *id == m.id)
+                .map(|(_, mv)| mv.linear_pos())
+                .unwrap_or((m.x as f32 + 0.5, m.y as f32 + 0.5));
+            if mx + 0.6 >= vp_x
+                && mx - 0.6 <= vp_x + 9.0
+                && mz + 0.6 >= vp_y
+                && mz - 0.6 <= vp_y + 9.0
+            {
+                push_retro_quad(
+                    &mut self.opaque_verts,
+                    mx - 0.5,
+                    mz - 0.5,
+                    1.0,
+                    1.0,
+                    0.35,
+                    m.tile as u32,
+                    0,
+                    white,
+                );
+            }
+        }
+
+        // 4. Gliding Hero (Chip)
+        if (0..BOARD_SIZE as i32).contains(&game.chip_x)
+            && (0..BOARD_SIZE as i32).contains(&game.chip_y)
+        {
+            let chip_u = game.upper[game.chip_y as usize * BOARD_SIZE + game.chip_x as usize];
+            if is_chip(chip_u) {
+                let (cx, cz) = fx.chip_move.linear_pos();
+                let layer = if is_swimming_chip(chip_u) {
+                    match Dir::from_low_bits(chip_u) {
+                        Dir::North => LAYER_AMIGA_SWIM_N,
+                        Dir::West => LAYER_AMIGA_SWIM_W,
+                        Dir::South => LAYER_AMIGA_SWIM_S,
+                        Dir::East => LAYER_AMIGA_SWIM_E,
+                    }
+                } else {
+                    chip_u
+                };
+                push_retro_quad(
+                    &mut self.opaque_verts,
+                    cx - 0.5,
+                    cz - 0.5,
+                    1.0,
+                    1.0,
+                    0.45,
+                    layer as u32,
+                    0,
+                    white,
+                );
+            }
+        }
+
+        // 5. Amiga OCS Copper-Blind Horizontal Level Wipe (`0.0 -> 1.0` over 0.32s)
+        if fx.wipe_progress < 1.0 {
+            let open = fx.wipe_progress.clamp(0.0, 1.0);
+            for row in 0..9 {
+                let stagger = (row as f32) * 0.035;
+                let slat_h = (1.0 - ((open - stagger) / (1.0 - 0.28)).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                if slat_h > 0.01 {
+                    let y0 = vp_y + row as f32;
+                    push_retro_quad(
+                        &mut self.opaque_verts,
+                        vp_x,
+                        y0,
+                        9.0,
+                        slat_h,
+                        0.72,
+                        0,
+                        10,
+                        [0.06, 0.09, 0.17, 1.0],
+                    );
+                    let bar_h = slat_h.min(0.11);
+                    push_retro_quad(
+                        &mut self.opaque_verts,
+                        vp_x,
+                        y0 + slat_h - bar_h,
+                        9.0,
+                        bar_h,
+                        0.76,
+                        0,
+                        10,
+                        [0.86, 0.54, 0.22, 1.0],
+                    );
+                }
+            }
+        }
     }
 
     fn build_scene_batches(&mut self, game: &MsccGame, fx: &PhysicsFxWorld, cam_eye: Vec3) {
@@ -2099,6 +2650,88 @@ fn mat4_perspective_wgpu_rh(fov_y_radians: f32, aspect: f32, z_near: f32, z_far:
     )
 }
 
+fn amiga_anim_layer(tile_id: u8, anim_tick: usize, tx: usize, ty: usize) -> u32 {
+    match tile_id {
+        tile::WATER => match (anim_tick + ((tx + ty) & 1)) & 3 {
+            0 => tile::WATER as u32,
+            1 => LAYER_AMIGA_WATER_F1 as u32,
+            2 => LAYER_AMIGA_WATER_F2 as u32,
+            _ => LAYER_AMIGA_WATER_F3 as u32,
+        },
+        tile::FIRE => match (anim_tick + tx * 3 + ty * 5) & 3 {
+            0 => tile::FIRE as u32,
+            1 => LAYER_AMIGA_FIRE_F1 as u32,
+            2 => LAYER_AMIGA_FIRE_F2 as u32,
+            _ => LAYER_AMIGA_FIRE_F3 as u32,
+        },
+        tile::EXIT => {
+            if (anim_tick / 2) & 1 == 0 {
+                tile::EXIT as u32
+            } else {
+                LAYER_AMIGA_EXIT_F1 as u32
+            }
+        }
+        tile::TELEPORT => {
+            if anim_tick & 1 == 0 {
+                tile::TELEPORT as u32
+            } else {
+                LAYER_AMIGA_TELE_F1 as u32
+            }
+        }
+        _ => tile_id as u32,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_retro_quad(
+    verts: &mut Vec<WorldVertex>,
+    x0: f32,
+    z0: f32,
+    w: f32,
+    h: f32,
+    y_elev: f32,
+    layer: u32,
+    flags: u32,
+    color: [f32; 4],
+) {
+    let x1 = x0 + w;
+    let z1 = z0 + h;
+    let n = [0.0, 1.0, 0.0];
+    let tl = WorldVertex {
+        pos: [x0, y_elev, z0],
+        normal: n,
+        uv: [0.0, 0.0],
+        color,
+        layer,
+        flags,
+    };
+    let tr = WorldVertex {
+        pos: [x1, y_elev, z0],
+        normal: n,
+        uv: [1.0, 0.0],
+        color,
+        layer,
+        flags,
+    };
+    let br = WorldVertex {
+        pos: [x1, y_elev, z1],
+        normal: n,
+        uv: [1.0, 1.0],
+        color,
+        layer,
+        flags,
+    };
+    let bl = WorldVertex {
+        pos: [x0, y_elev, z1],
+        normal: n,
+        uv: [0.0, 1.0],
+        color,
+        layer,
+        flags,
+    };
+    verts.extend_from_slice(&[bl, br, tr, bl, tr, tl]);
+}
+
 #[allow(dead_code)]
 fn _dir_unused(d: Dir) -> Dir {
     d
@@ -2184,7 +2817,7 @@ mod tests {
             immediate_size: 0,
         });
 
-        for fs in ["fs_world", "fs_sprite_cutout", "fs_alpha_decal"] {
+        for fs in ["fs_world", "fs_sprite_cutout", "fs_alpha_decal", "fs_retro_2d"] {
             let _ = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(fs),
                 layout: Some(&pl),

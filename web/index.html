@@ -6,80 +6,202 @@
   <meta name="theme-color" content="#090c15" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>Bit's Battle · Rust + WebGPU 3D Engine</title>
+  <title>Bit's Battle · 3D WebGPU · Win95 1:1 · Amiga Smooth</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <main class="hud-shell" id="appStage">
-    <canvas id="gpuCanvas" aria-label="Bit's Battle 3D WebGPU Game Board"></canvas>
-
-    <!-- Edge-to-edge Safe-Area Top Dock (auto-stacks HUD + Inventory on narrow 390px mobile viewports) -->
+  <main class="hud-shell" id="appStage" data-edition="0" data-ruleset="0">
+    <!-- Edge-to-edge Safe-Area Top Dock -->
     <div class="top-dock">
-    <header class="top-hud">
-      <div class="brand-level-group">
-        <button type="button" class="pill-btn level-trigger" id="openLevelsBtn" aria-label="Open level selector and .DAT / .CCL loader">
-          <span class="badge-num" id="hudLevelBadge">L1</span>
-          <span class="level-name" id="hudLevelTitle">Silicon Sanctuary</span>
-        </button>
-      </div>
-
-      <div class="counters-group" role="status" aria-live="polite">
-        <div class="stat-chip chips-stat" title="Chips Remaining">
-          <span class="stat-icon" aria-hidden="true">◈</span>
-          <span class="stat-label">BITS</span>
-          <strong class="stat-val" id="hudChipsLeft">0</strong>
+      <!-- Universal Edition & Ruleset Switcher Bar -->
+      <nav class="edition-bar" aria-label="Game Edition and Ruleset">
+        <div class="edition-pills" role="group" aria-label="Visual Edition">
+          <button type="button" class="edition-pill" data-edition-btn="0" aria-pressed="true">3D WebGPU</button>
+          <button type="button" class="edition-pill" data-edition-btn="1" aria-pressed="false">Win95 1:1</button>
+          <button type="button" class="edition-pill" data-edition-btn="2" aria-pressed="false">Amiga</button>
         </div>
-        <div class="stat-chip time-stat" title="Time Remaining">
-          <span class="stat-icon" aria-hidden="true">⏱</span>
-          <span class="stat-label">TIME</span>
-          <strong class="stat-val" id="hudTimeLeft">---</strong>
+
+        <div class="edition-right">
+          <button type="button" class="ruleset-pill" id="rulesetToggleBtn" title="Toggle simulation ruleset between strict Windows 95 CHIPS.EXE (110ms) and Amiga / Lynx (100ms)">
+            Rules: <strong id="rulesetLabel">Win95 MS</strong>
+          </button>
+          <button type="button" class="ruleset-pill import-pill" id="quickImportBtn" title="Load original Win95 CHIPS.DAT, CHIPS.EXE, and .WAV files">
+            📂 <span id="assetBadgeText">Win95 Files</span>
+          </button>
         </div>
-      </div>
+      </nav>
 
-      <div class="actions-group">
-        <button type="button" class="icon-btn" id="restartBtn" aria-label="Restart current level" title="Restart Level (R)">
-          <span aria-hidden="true">↻</span>
-        </button>
-        <button type="button" class="icon-btn" id="camCycleBtn" aria-label="Switch 3D/2D camera mode" title="Switch Camera (C)">
-          <span id="camModeLabel">3D</span>
-        </button>
-        <button type="button" class="icon-btn" id="soundBtn" aria-label="Toggle synthesized audio" aria-pressed="true" title="Toggle Audio (M)">
-          <span id="soundIcon" aria-hidden="true">🔊</span>
-        </button>
-        <button type="button" class="icon-btn" id="openFxBtn" aria-label="Open 3D graphics and controls settings" title="3D FX &amp; Settings">
-          <span aria-hidden="true">✨</span>
-        </button>
-      </div>
-    </header>
+      <!-- 3D WebGPU Glassmorphic HUD (shown in 3D WebGPU edition) -->
+      <header class="top-hud" id="modernTopHud">
+        <div class="brand-level-group">
+          <button type="button" class="pill-btn level-trigger" id="openLevelsBtn" aria-label="Open level selector and Win95 asset loader">
+            <span class="badge-num" id="hudLevelBadge">L1</span>
+            <span class="level-name" id="hudLevelTitle">Silicon Sanctuary</span>
+          </button>
+        </div>
 
-    <!-- Compact Inventory Strip (Keys + Boots) -->
-    <aside class="inventory-strip" aria-label="Inventory">
-      <div class="inv-slot key-blue" id="invKeyBlue" data-active="false" title="Blue Keys">
-        <span class="inv-dot" aria-hidden="true">🔑</span>
-        <span class="inv-count" id="cntKeyBlue">0</span>
-      </div>
-      <div class="inv-slot key-red" id="invKeyRed" data-active="false" title="Red Keys">
-        <span class="inv-dot" aria-hidden="true">🔑</span>
-        <span class="inv-count" id="cntKeyRed">0</span>
-      </div>
-      <div class="inv-slot key-green" id="invKeyGreen" data-active="false" title="Green Master Key">
-        <span class="inv-dot" aria-hidden="true">🔑</span>
-        <span class="inv-count" id="cntKeyGreen">0</span>
-      </div>
-      <div class="inv-slot key-yellow" id="invKeyYellow" data-active="false" title="Yellow Keys">
-        <span class="inv-dot" aria-hidden="true">🔑</span>
-        <span class="inv-count" id="cntKeyYellow">0</span>
-      </div>
-      <span class="inv-sep" aria-hidden="true"></span>
-      <div class="inv-slot boot-slot" id="invBootFlipper" data-active="false" title="Flippers (Swim in Water)">🏊</div>
-      <div class="inv-slot boot-slot" id="invBootFire" data-active="false" title="Fire Boots (Walk on Fire)">🔥</div>
-      <div class="inv-slot boot-slot" id="invBootSkate" data-active="false" title="Ice Skates (Grip on Ice)">⛸</div>
-      <div class="inv-slot boot-slot" id="invBootSuction" data-active="false" title="Suction Boots (Resist Force Floors)">🧲</div>
-    </aside>
+        <div class="counters-group" role="status" aria-live="polite">
+          <div class="stat-chip chips-stat" title="Chips Remaining">
+            <span class="stat-icon" aria-hidden="true">◈</span>
+            <span class="stat-label">BITS</span>
+            <strong class="stat-val" id="hudChipsLeft">0</strong>
+          </div>
+          <div class="stat-chip time-stat" title="Time Remaining">
+            <span class="stat-icon" aria-hidden="true">⏱</span>
+            <span class="stat-label">TIME</span>
+            <strong class="stat-val" id="hudTimeLeft">---</strong>
+          </div>
+        </div>
+
+        <div class="actions-group">
+          <button type="button" class="icon-btn" id="restartBtn" aria-label="Restart current level" title="Restart Level (R)">
+            <span aria-hidden="true">↻</span>
+          </button>
+          <button type="button" class="icon-btn" id="camCycleBtn" aria-label="Switch 3D/2D camera mode" title="Switch Camera (C)">
+            <span id="camModeLabel">3D</span>
+          </button>
+          <button type="button" class="icon-btn" id="soundBtn" aria-label="Toggle audio" aria-pressed="true" title="Toggle Audio (M)">
+            <span id="soundIcon" aria-hidden="true">🔊</span>
+          </button>
+          <button type="button" class="icon-btn" id="openFxBtn" aria-label="Open graphics and controls settings" title="3D FX &amp; Settings">
+            <span aria-hidden="true">✨</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Compact 3D Inventory Strip -->
+      <aside class="inventory-strip" id="modernInvStrip" aria-label="Inventory">
+        <div class="inv-slot key-blue" id="invKeyBlue" data-active="false" title="Blue Keys">
+          <span class="inv-dot" aria-hidden="true">🔑</span>
+          <span class="inv-count" id="cntKeyBlue">0</span>
+        </div>
+        <div class="inv-slot key-red" id="invKeyRed" data-active="false" title="Red Keys">
+          <span class="inv-dot" aria-hidden="true">🔑</span>
+          <span class="inv-count" id="cntKeyRed">0</span>
+        </div>
+        <div class="inv-slot key-green" id="invKeyGreen" data-active="false" title="Green Master Key">
+          <span class="inv-dot" aria-hidden="true">🔑</span>
+          <span class="inv-count" id="cntKeyGreen">0</span>
+        </div>
+        <div class="inv-slot key-yellow" id="invKeyYellow" data-active="false" title="Yellow Keys">
+          <span class="inv-dot" aria-hidden="true">🔑</span>
+          <span class="inv-count" id="cntKeyYellow">0</span>
+        </div>
+        <span class="inv-sep" aria-hidden="true"></span>
+        <div class="inv-slot boot-slot" id="invBootFlipper" data-active="false" title="Flippers">🏊</div>
+        <div class="inv-slot boot-slot" id="invBootFire" data-active="false" title="Fire Boots">🔥</div>
+        <div class="inv-slot boot-slot" id="invBootSkate" data-active="false" title="Ice Skates">⛸</div>
+        <div class="inv-slot boot-slot" id="invBootSuction" data-active="false" title="Suction Boots">🧲</div>
+      </aside>
     </div>
 
-    <!-- Live Hint Toast (shown automatically when stepping on '?' Hint tile) -->
+    <!-- Adaptive Board Window: Full-Bleed in 3D WebGPU, Authentic Beveled Window in Win95 1:1 & Amiga -->
+    <section class="board-window" id="boardWindow" aria-label="Game Viewport Window">
+      <!-- Classic Window Titlebar (Win95 WEP / Amiga OCS) -->
+      <div class="classic-titlebar" id="classicTitlebar">
+        <div class="classic-title-left">
+          <span class="classic-app-icon" id="classicAppIcon" aria-hidden="true">🧩</span>
+          <span class="classic-window-title" id="classicWindowTitle">Bit's Battle - Windows 95 Edition</span>
+        </div>
+        <div class="classic-caption-btns">
+          <button type="button" class="classic-cap-btn" id="classicSoundBtn" aria-label="Toggle sound" title="Toggle Sound (M)">🔊</button>
+          <button type="button" class="classic-cap-btn" id="classicSettingsBtn" aria-label="Controls and settings" title="Settings">?</button>
+        </div>
+      </div>
+
+      <!-- Classic Menu Bar -->
+      <div class="classic-menubar" id="classicMenubar" role="toolbar" aria-label="Classic Game Menu">
+        <button type="button" class="classic-menu-item" id="classicLevelsMenuBtn"><u>L</u>evels…</button>
+        <button type="button" class="classic-menu-item" id="classicRestartMenuBtn"><u>R</u>estart</button>
+        <button type="button" class="classic-menu-item" id="classicPrevMenuBtn" title="Previous Level">◀ Prev</button>
+        <button type="button" class="classic-menu-item" id="classicNextMenuBtn" title="Next Level">Next ▶</button>
+        <button type="button" class="classic-menu-item" id="classicImportMenuBtn"><u>W</u>in95 Files…</button>
+      </div>
+
+      <!-- Classic Client Area (9x9 Sunken Playfield + Authentic Right LED Sidebar) -->
+      <div class="classic-client">
+        <div class="viewport-frame" id="viewportFrame">
+          <canvas id="gpuCanvas" aria-label="Bit's Battle WebGPU Game Board"></canvas>
+
+          <!-- Authentic Windows 95 Floating Level / Password Placard (dismissed on first move) -->
+          <div class="win95-placard" id="win95Placard" hidden>
+            <div class="placard-inner">
+              <div class="placard-level" id="placardLevelText">Level 1</div>
+              <div class="placard-title" id="placardTitleText">"SILICON SANCTUARY"</div>
+              <div class="placard-pw" id="placardPwText">Password: SPARK</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Classic Right Sidebar (Win95 INFOWND LEDs & 4x2 Inventory / Amiga Copper Readout) -->
+        <aside class="classic-sidebar" id="classicSidebar" aria-label="Classic Status Panel">
+          <div class="classic-counters-row">
+            <div class="led-group">
+              <span class="led-caption">LEVEL</span>
+              <div class="led-bezel">
+                <canvas id="ledLevelCanvas" width="51" height="23" aria-label="Level Counter"></canvas>
+              </div>
+            </div>
+
+            <div class="led-group">
+              <span class="led-caption">TIME</span>
+              <div class="led-bezel">
+                <canvas id="ledTimeCanvas" width="51" height="23" aria-label="Time Remaining Counter"></canvas>
+              </div>
+            </div>
+
+            <div class="led-group">
+              <span class="led-caption" id="classicChipsCaption">CHIPS LEFT</span>
+              <div class="led-bezel">
+                <canvas id="ledChipsCanvas" width="51" height="23" aria-label="Chips Left Counter"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <!-- Classic 4x2 Sunken Inventory Grid (replaced by Hint Box while standing on '?' tile, just like CHIPS.EXE!) -->
+          <div class="classic-inv-wrap">
+            <div class="classic-inv-grid" id="classicInvGrid" aria-label="Classic Inventory">
+              <div class="classic-slot" id="cSlotKeyBlue" data-active="false" title="Blue Keys">
+                <span class="c-icon c-key-blue">🔑</span><span class="c-cnt" id="cCntBlue"></span>
+              </div>
+              <div class="classic-slot" id="cSlotKeyRed" data-active="false" title="Red Keys">
+                <span class="c-icon c-key-red">🔑</span><span class="c-cnt" id="cCntRed"></span>
+              </div>
+              <div class="classic-slot" id="cSlotKeyGreen" data-active="false" title="Green Key">
+                <span class="c-icon c-key-green">🔑</span><span class="c-cnt" id="cCntGreen"></span>
+              </div>
+              <div class="classic-slot" id="cSlotKeyYellow" data-active="false" title="Yellow Keys">
+                <span class="c-icon c-key-yellow">🔑</span><span class="c-cnt" id="cCntYellow"></span>
+              </div>
+              <div class="classic-slot" id="cSlotBootFlipper" data-active="false" title="Flippers">
+                <span class="c-icon">🏊</span>
+              </div>
+              <div class="classic-slot" id="cSlotBootFire" data-active="false" title="Fire Boots">
+                <span class="c-icon">🔥</span>
+              </div>
+              <div class="classic-slot" id="cSlotBootSkate" data-active="false" title="Ice Skates">
+                <span class="c-icon">⛸</span>
+              </div>
+              <div class="classic-slot" id="cSlotBootSuction" data-active="false" title="Suction Boots">
+                <span class="c-icon">🧲</span>
+              </div>
+            </div>
+
+            <div class="classic-hint-box" id="classicHintBox" hidden>
+              <p id="classicHintText"></p>
+            </div>
+          </div>
+
+          <div class="classic-score-bar" id="classicScoreBar">
+            <span>SCORE</span>
+            <strong id="classicScoreVal">0</strong>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Live Hint Toast (used in 3D WebGPU mode) -->
     <section class="hint-banner" id="hintBanner" hidden aria-live="polite">
       <strong class="hint-tag">HINT</strong>
       <p id="hintText"></p>
@@ -89,23 +211,25 @@
     <section class="outcome-card" id="outcomeCard" hidden aria-live="assertive">
       <h2 id="outcomeHeading">Level Complete!</h2>
       <p id="outcomeBody"></p>
+      <p class="outcome-score" id="outcomeScoreLine" hidden></p>
       <div class="outcome-actions">
         <button type="button" class="primary-btn" id="outcomePrimaryBtn">Next Level</button>
         <button type="button" class="ghost-btn" id="outcomeRetryBtn">Play Again</button>
+        <button type="button" class="ghost-btn" id="outcomeSkipBtn" hidden>Skip Level (Melinda) ▶</button>
       </div>
     </section>
 
     <!-- Loading / WebGPU Error Banner -->
     <section class="boot-overlay" id="bootOverlay">
       <div class="boot-box">
-        <h1>Bit's Battle · 3D WebGPU</h1>
-        <p id="bootMessage">Initializing Rust WASM + 128×128 PBR Texture Arrays &amp; WGSL Pipelines…</p>
+        <h1>Bit's Battle · WebGPU Engine</h1>
+        <p id="bootMessage">Initializing Rust WASM + 3D PBR, Win95 1:1 &amp; Amiga OCS Pipelines…</p>
       </div>
     </section>
 
-    <!-- Mobile-First Bottom Touch Deck (Thumb D-Pad + Camera Pill Switcher + Orbit/Zoom) -->
+    <!-- Mobile-First Bottom Touch Deck (Thumb D-Pad + 3D Camera Pill Switcher) -->
     <footer class="bottom-deck">
-      <div class="camera-bar" role="group" aria-label="Camera View Modes">
+      <div class="camera-bar" id="cameraBar" role="group" aria-label="Camera View Modes">
         <button type="button" class="cam-pill" data-cam="0" aria-pressed="true">Diorama</button>
         <button type="button" class="cam-pill" data-cam="1" aria-pressed="false">2D HD</button>
         <button type="button" class="cam-pill" data-cam="2" aria-pressed="false">Chase 3D</button>
@@ -123,10 +247,10 @@
     </footer>
   </main>
 
-  <!-- Native Modal Dialog: Level Picker & .DAT / .CCL Loader -->
+  <!-- Native Modal Dialog: Levels & Local Win95 Game Copy Importer -->
   <dialog id="levelsDialog" closedby="any" aria-labelledby="levelsDialogTitle">
     <div class="dialog-header">
-      <h1 id="levelsDialogTitle">Levels &amp; .DAT / .CCL Loader</h1>
+      <h1 id="levelsDialogTitle">Levels &amp; Win95 / .CCL Assets</h1>
       <form method="dialog">
         <button value="close" class="icon-btn" aria-label="Close levels dialog" autofocus>✕</button>
       </form>
@@ -134,18 +258,22 @@
 
     <div class="dialog-section">
       <p class="dialog-sub">
-        Play the built-in 6-level <strong>Bit's Battle</strong> 3D Showcase Pack or load any classic <code>.DAT</code> / community <code>.CCL</code> puzzle pack directly on-device (100% client-side Rust WASM).
+        Select or drag-and-drop your original Windows 95 files (<code>CHIPS.DAT</code>, <code>CHIPS.EXE</code>, <code>OBJ32_4.BMP</code>, and <code>*.WAV</code> sounds) at once! Files stay <strong>100% local in your browser</strong> (cached in IndexedDB, never uploaded).
       </p>
       <div class="file-row">
         <label class="primary-btn file-label">
-          <span>📂 Load .DAT / .CCL Pack</span>
-          <input type="file" id="datFileInput" accept=".dat,.ccl,.DAT,.CCL" hidden />
+          <span>💿 Import Win95 Files (.DAT / .EXE / .WAV)</span>
+          <input type="file" id="datFileInput" multiple accept=".dat,.ccl,.exe,.bmp,.wav,.DAT,.CCL,.EXE,.BMP,.WAV" hidden />
         </label>
-        <button type="button" class="ghost-btn" id="restoreShowcaseBtn">★ Built-in Showcase</button>
+        <button type="button" class="ghost-btn" id="restoreShowcaseBtn">★ Built-in 3D Pack</button>
+        <button type="button" class="ghost-btn" id="clearWin95AssetsBtn" title="Clear cached Win95 graphics and WAVs and return to clean-room assets">↺ Clean-Room Reset</button>
         <button type="button" class="ghost-btn" id="exportCclBtn">⬇ Export .CCL</button>
       </div>
+      <p class="asset-status-line" id="win95AssetStatusLine">
+        Assets: Clean-Room Built-In (drop CHIPS.DAT / CHIPS.EXE / *.WAV anytime)
+      </p>
       <div class="password-row">
-        <input type="text" id="passwordInput" maxlength="12" placeholder="Jump by level # or password (e.g. MAGMA)" aria-label="Level number or password" />
+        <input type="text" id="passwordInput" maxlength="12" placeholder="Jump by level # or password (e.g. BDHP, MAGMA)" aria-label="Level number or password" />
         <button type="button" class="ghost-btn" id="passwordGoBtn">Go</button>
       </div>
       <p class="pack-meta" id="packMetaLabel"></p>
@@ -154,10 +282,10 @@
     <div class="level-grid" id="levelListContainer" role="region" aria-label="Available Levels" tabindex="0"></div>
   </dialog>
 
-  <!-- Native Modal Dialog: 3D Graphical Upgrade & Controls Inspector -->
+  <!-- Native Modal Dialog: 3D Graphical Upgrade, Edition & Controls Inspector -->
   <dialog id="fxDialog" closedby="any" aria-labelledby="fxDialogTitle">
     <div class="dialog-header">
-      <h1 id="fxDialogTitle">3D Engine &amp; FX Settings</h1>
+      <h1 id="fxDialogTitle">Engine, Editions &amp; FX Settings</h1>
       <form method="dialog">
         <button value="close" class="icon-btn" aria-label="Close graphics settings" autofocus>✕</button>
       </form>
@@ -166,19 +294,19 @@
     <div class="dialog-section fx-controls">
       <label class="switch-row">
         <input type="checkbox" id="chkLiquids" checked />
-        <span><strong>3D Shallow-Water Liquids</strong> — Interactive 96×96 ripple waves, Fresnel &amp; caustics</span>
+        <span><strong>3D Shallow-Water Liquids</strong> — Interactive 96×96 ripple waves, Fresnel &amp; caustics (3D mode)</span>
       </label>
       <label class="switch-row">
         <input type="checkbox" id="chkParticles" checked />
-        <span><strong>Volumetric Flames, Smoke &amp; Sparks</strong> — Buoyant fire tongues, fire-lit smoke &amp; splash drops</span>
+        <span><strong>Volumetric Flames, Smoke &amp; Sparks</strong> — Buoyant fire tongues, fire-lit smoke &amp; splash drops (3D mode)</span>
       </label>
       <label class="switch-row">
         <input type="checkbox" id="chkFog" checked />
-        <span><strong>Atmospheric &amp; Ground-Mist Fog</strong> — Exponential depth fog &amp; creeping dungeon mist</span>
+        <span><strong>Atmospheric &amp; Ground-Mist Fog</strong> — Exponential depth fog &amp; creeping dungeon mist (3D mode)</span>
       </label>
       <label class="switch-row">
         <input type="checkbox" id="chkDecals" checked />
-        <span><strong>Persistent Surface Decals</strong> — Bomb scorch craters, water splash rings &amp; slime trails</span>
+        <span><strong>Persistent Surface Decals</strong> — Bomb scorch craters, water splash rings &amp; slime trails (3D mode)</span>
       </label>
       <label class="switch-row">
         <input type="checkbox" id="chkCamRelative" checked />
@@ -192,7 +320,7 @@
       <div class="zoom-row">
         <button type="button" class="ghost-btn" id="zoomInBtn">Zoom +</button>
         <button type="button" class="ghost-btn" id="zoomOutBtn">Zoom −</button>
-        <button type="button" class="ghost-btn" id="resetCamBtn">Reset Camera</button>
+        <button type="button" class="ghost-btn" id="resetCamBtn">Reset 3D View</button>
       </div>
 
       <div class="telemetry-bar" id="fxTelemetry">

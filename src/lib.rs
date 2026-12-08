@@ -8,17 +8,18 @@ pub mod mscc;
 pub mod physics_fx;
 pub mod renderer;
 pub mod tiles;
+pub mod win95_res;
 
 #[cfg(target_arch = "wasm32")]
 use crate::dat_parser::LevelSet;
 #[cfg(target_arch = "wasm32")]
 use crate::levels::build_showcase_levelset;
 #[cfg(target_arch = "wasm32")]
-use crate::mscc::MsccGame;
+use crate::mscc::{MsccGame, Ruleset};
 #[cfg(target_arch = "wasm32")]
 use crate::physics_fx::PhysicsFxWorld;
 #[cfg(target_arch = "wasm32")]
-use crate::renderer::{CameraMode, WgpuRenderer};
+use crate::renderer::{CameraMode, EditionMode, WgpuRenderer};
 #[cfg(target_arch = "wasm32")]
 use crate::tiles::Autopsy;
 use crate::tiles::Dir;
@@ -39,6 +40,8 @@ pub struct BitsBattleEngine {
     renderer: WgpuRenderer,
     tick_accum: f32,
     queued_sfx: Vec<u8>,
+    win95_digits: Option<(u32, u32, Vec<u8>)>,
+    win95_infownd: Option<(u32, u32, Vec<u8>)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -79,23 +82,59 @@ impl BitsBattleEngine {
             renderer,
             tick_accum: 0.0,
             queued_sfx: Vec::with_capacity(16),
+            win95_digits: None,
+            win95_infownd: None,
         })
+    }
+
+    fn sync_glide_cadence(&mut self) {
+        if self.renderer.settings.edition == EditionMode::Amiga {
+            let t = self.game.ruleset.tick_seconds();
+            self.fx.set_glide_cadence(2.0 * t, t);
+        } else {
+            self.fx.set_glide_cadence(0.10, 0.055);
+        }
+    }
+
+    fn map_input_dir(&self, dir_code: u8, camera_relative: bool) -> Dir {
+        let raw_dir = match dir_code {
+            0 => Dir::North,
+            1 => Dir::West,
+            2 => Dir::South,
+            _ => Dir::East,
+        };
+        if !camera_relative
+            || self.renderer.settings.edition != EditionMode::Modern3D
+            || self.renderer.settings.camera_mode == CameraMode::TopDown2D
+        {
+            raw_dir
+        } else {
+            let cam_yaw = match self.renderer.settings.camera_mode {
+                CameraMode::Diorama => -self.renderer.settings.orbit_yaw,
+                CameraMode::Chase3D | CameraMode::FirstPerson3D => {
+                    self.fx.chip_yaw + self.renderer.settings.orbit_yaw
+                }
+                CameraMode::TopDown2D => 0.0,
+            };
+            rotate_input_by_yaw(raw_dir, cam_yaw)
+        }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
         self.renderer.resize(width, height);
     }
 
-    /// Step MSCC 110ms deterministic simulation ticks, update 60fps 3D wave/particle/debris physics,
-    /// and submit the WebGPU frame.
+    /// Step deterministic simulation ticks (`110ms` Win95 MS or `100ms` Amiga/Lynx),
+    /// update 60fps wave/particle/debris/glide animations, and submit the WebGPU frame.
     pub fn tick_and_render(&mut self, dt_seconds: f32) {
         let dt = dt_seconds.clamp(0.0, 0.10);
+        let tick_sec = self.game.ruleset.tick_seconds();
 
         if !self.game.paused && self.game.has_started_moving && self.game.autopsy == Autopsy::Alive
         {
             self.tick_accum = (self.tick_accum + dt).min(0.33);
-            while self.tick_accum >= MSCC_TICK_SECONDS {
-                self.tick_accum -= MSCC_TICK_SECONDS;
+            while self.tick_accum >= tick_sec {
+                self.tick_accum -= tick_sec;
                 self.game.step_tick();
             }
         }
@@ -120,31 +159,85 @@ impl BitsBattleEngine {
     }
 
     /// `dir_code`: `0 = Up/North`, `1 = Left/West`, `2 = Down/South`, `3 = Right/East`.
-    /// When `camera_relative` is true, maps D-pad / WASD relative to the active 3D camera yaw!
+    /// When `camera_relative` is true in 3D mode, maps D-pad / WASD relative to the active 3D camera yaw!
     pub fn press_dir(&mut self, dir_code: u8, camera_relative: bool) {
-        let raw_dir = match dir_code {
-            0 => Dir::North,
-            1 => Dir::West,
-            2 => Dir::South,
-            _ => Dir::East,
-        };
-
-        let mapped = if !camera_relative
-            || self.renderer.settings.camera_mode == CameraMode::TopDown2D
-        {
-            raw_dir
-        } else {
-            let cam_yaw = match self.renderer.settings.camera_mode {
-                CameraMode::Diorama => -self.renderer.settings.orbit_yaw,
-                CameraMode::Chase3D | CameraMode::FirstPerson3D => {
-                    self.fx.chip_yaw + self.renderer.settings.orbit_yaw
-                }
-                CameraMode::TopDown2D => 0.0,
-            };
-            rotate_input_by_yaw(raw_dir, cam_yaw)
-        };
-
+        let mapped = self.map_input_dir(dir_code, camera_relative);
         self.game.input_direction(mapped);
+    }
+
+    /// Update continuous held direction (`dir_code < 0` clears held state; `0..=3` holds direction).
+    pub fn set_held_dir(&mut self, dir_code: i32, camera_relative: bool) {
+        if dir_code < 0 {
+            self.game.set_held_direction(None);
+        } else {
+            let mapped = self.map_input_dir(dir_code as u8, camera_relative);
+            self.game.set_held_direction(Some(mapped));
+        }
+    }
+
+    pub fn dismiss_placard(&mut self) {
+        self.game.level_placard_visible = false;
+    }
+
+    /// Switch visual edition: `0 = Modern 3D WebGPU`, `1 = Win95 1:1`, `2 = Amiga Smooth`.
+    pub fn set_edition(&mut self, edition: u8) {
+        let next = EditionMode::from_u8(edition);
+        if self.renderer.settings.edition != next && next == EditionMode::Amiga {
+            self.fx.wipe_progress = 0.0;
+        }
+        self.renderer.settings.edition = next;
+        self.sync_glide_cadence();
+    }
+
+    pub fn get_edition(&self) -> u8 {
+        self.renderer.settings.edition as u8
+    }
+
+    /// Switch simulation ruleset: `0 = Win95 MS (CHIPS.EXE)`, `1 = Amiga / Lynx`.
+    pub fn set_ruleset(&mut self, ruleset: u8) {
+        self.game.ruleset = Ruleset::from_u8(ruleset);
+        self.tick_accum = 0.0;
+        self.sync_glide_cadence();
+    }
+
+    pub fn get_ruleset(&self) -> u8 {
+        self.game.ruleset as u8
+    }
+
+    /// Extract original Win95 `CHIPS.EXE` (`OBJ32_4`, `#200` LED digits, `INFOWND`) or standalone
+    /// `OBJ32_4.BMP` directly in WebAssembly and hot-swap the `Win95 1:1` GPU texture array!
+    pub fn load_win95_exe_or_bmp(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
+        let pack = crate::win95_res::extract_win95_resources(bytes)
+            .map_err(|e| JsValue::from_str(&e))?;
+        self.renderer.upload_win95_atlas(&pack.atlas, true);
+        let (has_digits, dw, dh) = match &pack.digits_rgba {
+            Some((w, h, _)) => (true, *w, *h),
+            None => (false, 0, 0),
+        };
+        let (has_info, iw, ih) = match &pack.infownd_rgba {
+            Some((w, h, _)) => (true, *w, *h),
+            None => (false, 0, 0),
+        };
+        self.win95_digits = pack.digits_rgba;
+        self.win95_infownd = pack.infownd_rgba;
+        Ok(format!(
+            "{{\"authentic\":true,\"hasDigits\":{has_digits},\"digitsWidth\":{dw},\"digitsHeight\":{dh},\"hasInfoWnd\":{has_info},\"infoWidth\":{iw},\"infoHeight\":{ih}}}"
+        ))
+    }
+
+    pub fn restore_cleanroom_win95_atlas(&mut self) {
+        let clean = crate::win95_res::generate_cleanroom_win95_atlas();
+        self.renderer.upload_win95_atlas(&clean, false);
+        self.win95_digits = None;
+        self.win95_infownd = None;
+    }
+
+    pub fn take_win95_digits_rgba(&mut self) -> Option<Vec<u8>> {
+        self.win95_digits.take().map(|(_, _, rgba)| rgba)
+    }
+
+    pub fn take_win95_infownd_rgba(&mut self) -> Option<Vec<u8>> {
+        self.win95_infownd.take().map(|(_, _, rgba)| rgba)
     }
 
     /// Unproject a canvas tap (`ndc_x, ndc_y` in `[-1, 1]`) onto the 3D board plane for tap-to-walk!
@@ -287,6 +380,15 @@ impl BitsBattleEngine {
                 "\"hint\":\"{}\",",
                 "\"paused\":{},",
                 "\"cameraMode\":{},",
+                "\"edition\":{},",
+                "\"ruleset\":{},",
+                "\"authenticWin95\":{},",
+                "\"placardVisible\":{},",
+                "\"restarts\":{},",
+                "\"melindaOffer\":{},",
+                "\"levelBonus\":{},",
+                "\"timeBonus\":{},",
+                "\"totalScore\":{},",
                 "\"keys\":[{},{},{},{}],",
                 "\"boots\":[{},{},{},{}],",
                 "\"particles\":{},",
@@ -310,6 +412,15 @@ impl BitsBattleEngine {
             hint,
             g.paused,
             self.renderer.settings.camera_mode as u8,
+            self.renderer.settings.edition as u8,
+            g.ruleset as u8,
+            self.renderer.win95_has_authentic_assets,
+            g.level_placard_visible,
+            g.restart_count,
+            g.melinda_count >= 10,
+            g.last_level_bonus,
+            g.last_time_bonus,
+            g.total_score,
             inv.blue_keys,
             inv.red_keys,
             inv.green_keys,

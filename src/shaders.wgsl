@@ -421,3 +421,40 @@ fn fs_particle_glow(in: ParticleVaryings) -> @location(0) vec4<f32> {
     let hot = mix(in.color.rgb, vec3<f32>(1.0, 1.0, 1.0), pow(clamp(1.0 - r, 0.0, 1.0), 3.0) * 0.65);
     return vec4<f32>(hot * glow, glow * 0.25);
 }
+
+// ============================================================================
+// Classic 2D Pixel-Exact Orthographic Pipeline (Win95 1:1 & Amiga Smooth)
+// ============================================================================
+
+fn linear_to_srgb_exact(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = x * 12.92;
+    let hi = 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(lo, hi, x > vec3<f32>(0.0031308));
+}
+
+@fragment
+fn fs_retro_2d(in: WorldVaryings) -> @location(0) vec4<f32> {
+    // Sample unconditionally at top of fragment shader to satisfy strict WebGPU uniformity
+    let tex_col = textureSampleLevel(albedo_tex, tex_sampler, in.uv, i32(in.layer), 0.0);
+
+    // Clip cleanly to the 9x9 tile viewport rectangle passed in scene.sun_dir.xyz = (vp_x, vp_y, 9.0)
+    let vp = scene.sun_dir;
+    if (in.world_pos.x < vp.x || in.world_pos.x > vp.x + vp.z ||
+        in.world_pos.z < vp.y || in.world_pos.z > vp.y + vp.z) {
+        discard;
+    }
+
+    // Flag 10: Untextured solid color quad (Amiga copper-blind wipe slats)
+    if (in.flags == 10u) {
+        return in.color;
+    }
+
+    if (tex_col.a < 0.5) {
+        discard;
+    }
+
+    let raw_rgb = tex_col.rgb * in.color.rgb;
+    let out_rgb = select(raw_rgb, linear_to_srgb_exact(raw_rgb), vp.w > 0.5);
+    return vec4<f32>(out_rgb, 1.0);
+}

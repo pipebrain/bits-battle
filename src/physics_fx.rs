@@ -181,6 +181,15 @@ impl SmoothMove {
         let hop = (t * std::f32::consts::PI).sin() * if t < 1.0 { 1.0 } else { 0.0 };
         (x, z, hop)
     }
+
+    /// Pure constant-velocity linear interpolation (`[0..1]`) for Amiga smooth sub-tile gliding.
+    pub fn linear_pos(&self) -> (f32, f32) {
+        let t = self.progress.clamp(0.0, 1.0);
+        (
+            self.from_x + (self.to_x - self.from_x) * t,
+            self.from_z + (self.to_z - self.from_z) * t,
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -368,6 +377,9 @@ pub struct PhysicsFxWorld {
     pub wall_heights: [f32; BOARD_CELLS],
     pub camera_shake: f32,
     pub flash_light: Option<(Vec3, [f32; 3], f32)>,
+    pub step_duration: f32,
+    pub slide_duration: f32,
+    pub wipe_progress: f32,
     ambient_emit_accum: f32,
     rng: XorShift32,
 }
@@ -406,9 +418,17 @@ impl PhysicsFxWorld {
             wall_heights: [0.0; BOARD_CELLS],
             camera_shake: 0.0,
             flash_light: None,
+            step_duration: 0.10,
+            slide_duration: 0.055,
+            wipe_progress: 0.0,
             ambient_emit_accum: 0.0,
             rng: XorShift32::new(0xC419_53D1),
         }
+    }
+
+    pub fn set_glide_cadence(&mut self, step_duration: f32, slide_duration: f32) {
+        self.step_duration = step_duration.max(0.02);
+        self.slide_duration = slide_duration.max(0.02);
     }
 
     pub fn reset_for_level(
@@ -432,6 +452,7 @@ impl PhysicsFxWorld {
         self.bump_offset = Vec3::ZERO;
         self.camera_shake = 0.0;
         self.flash_light = None;
+        self.wipe_progress = 0.0;
         for i in 0..BOARD_CELLS {
             self.wall_heights[i] = target_wall_height(upper[i]);
         }
@@ -506,13 +527,18 @@ impl PhysicsFxWorld {
                     swimming,
                     sliding,
                 } => {
+                    let manhattan = (to.0 - from.0).abs() + (to.1 - from.1).abs();
                     self.chip_move = SmoothMove {
                         from_x: from.0 as f32 + 0.5,
                         from_z: from.1 as f32 + 0.5,
                         to_x: to.0 as f32 + 0.5,
                         to_z: to.1 as f32 + 0.5,
-                        progress: 0.0,
-                        duration: if sliding { 0.055 } else { 0.10 },
+                        progress: if manhattan > 1 { 1.0 } else { 0.0 },
+                        duration: if sliding {
+                            self.slide_duration
+                        } else {
+                            self.step_duration
+                        },
                         dir,
                     };
                     let wx = to.0 as f32 + 0.5;
@@ -577,13 +603,14 @@ impl PhysicsFxWorld {
                     to,
                     dir,
                 } => {
+                    let manhattan = (to.0 - from.0).abs() + (to.1 - from.1).abs();
                     let mv = SmoothMove {
                         from_x: from.0 as f32 + 0.5,
                         from_z: from.1 as f32 + 0.5,
                         to_x: to.0 as f32 + 0.5,
                         to_z: to.1 as f32 + 0.5,
-                        progress: 0.0,
-                        duration: 0.10,
+                        progress: if manhattan > 1 { 1.0 } else { 0.0 },
+                        duration: self.step_duration,
                         dir,
                     };
                     if let Some(entry) = self.monster_moves.iter_mut().find(|(mid, _)| *mid == id) {
@@ -631,6 +658,7 @@ impl PhysicsFxWorld {
                     }
                 }
                 FxEvent::BlockMoved { from, to, dir } => {
+                    let manhattan = (to.0 - from.0).abs() + (to.1 - from.1).abs();
                     self.block_anims.retain(|b| !(b.dest_x == from.0 && b.dest_y == from.1));
                     self.block_anims.push(BlockAnim {
                         dest_x: to.0,
@@ -640,8 +668,8 @@ impl PhysicsFxWorld {
                             from_z: from.1 as f32 + 0.5,
                             to_x: to.0 as f32 + 0.5,
                             to_z: to.1 as f32 + 0.5,
-                            progress: 0.0,
-                            duration: 0.085,
+                            progress: if manhattan > 1 { 1.0 } else { 0.0 },
+                            duration: self.step_duration,
                             dir,
                         },
                     });
@@ -990,6 +1018,7 @@ impl PhysicsFxWorld {
     ) {
         let dt = dt.clamp(0.0, 0.05);
         self.time += dt;
+        self.wipe_progress = (self.wipe_progress + dt / 0.32).min(1.0);
         self.camera_shake = (self.camera_shake - dt * 1.4).max(0.0);
         self.bump_offset *= (1.0 - dt * 14.0).max(0.0);
 

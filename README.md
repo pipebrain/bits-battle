@@ -4,6 +4,11 @@
 
 **Bit's Battle** is a mobile-first **Rust + WebAssembly + WebGPU** 3D / HD-2D grid puzzle game and engine. It pairs tick-accurate classic MSCC (`CHIPS.EXE`) simulation rules and binary `.DAT` / `.CCL` levelset support with a complete modern 3D graphical upgrade:
 
+- **3 Switchable Visual Editions + 2 Simulation Rulesets**:
+  - **3D WebGPU**: Full 3D extruded architecture, 96×96 shallow-water liquids, volumetric flames/smoke/sparks, dynamic lights, fog, and 4 cameras (**Diorama**, **2D HD**, **Chase 3D**, **1st-Person**).
+  - **Win95 1:1**: Period-authentic Windows 95 WEP (`#008080` desktop, `#C0C0C0` 3D bevel window, sunken `9×9` discrete viewport, floating Level/Password placard, yellow/green 3-digit `17×23` LED counters, and `4×2` inventory/hint swap). Ships with clean-room 16-color VGA pixel art and can load your original Win95 `CHIPS.DAT`, `CHIPS.EXE` (`NE` `BI_RLE4` `OBJ32_4` + `#200` LED digits), and `*.WAV` sound effects 100% locally in-browser!
+  - **Amiga Smooth**: 1990 Commodore Amiga OCS/ECS copper-and-steel edition featuring continuous sub-tile pixel scrolling of the `9×9` viewport, constant-velocity linear sprite/crate/monster gliding, multi-frame animated water/fire/exit/teleport tiles, and copper-blind level wipe transitions.
+  - **Independent Ruleset Toggle (`Win95 MS` vs. `Amiga / Lynx`)**: Mix any visual edition with either strict `CHIPS.EXE` MS timing (`110 ms` tick, even/odd parity, latch-open brown trap buttons) or responsive Amiga/Lynx rules (`100 ms` parity-free cadence, dynamic hold-down brown trap buttons).
 - **128×128 Procedural HD Sprites & PBR Normal-Mapped Tiles**: Pure-Rust 128-layer SDF/procedural `Rgba8UnormSrgb` albedo + Sobel-derived normal, roughness, and emissive texture arrays generated at startup with zero copyrighted external assets.
 - **3D Architecture, Liquids & Physics**:
   - Extruded 3D bevelled stone/metal walls, pneumatic hydraulic toggle walls & doors, raised 3D ice corner bumpers, translucent energy panels, and scrolling neon conveyors.
@@ -50,10 +55,11 @@ Then open `http://127.0.0.1:8790/` on desktop or mobile.
 | **Thumb D-Pad** / **Swipe** / **WASD** / **Arrows** | Move Bit (supports hold-repeat & thumb-sliding across pads) |
 | **Tap / Click on 3D Board** | Ray-picked 3D tap-to-walk |
 | **2-Finger Pinch & Drag** (or **Right-Drag** / **Orbit** pill) | Zoom & orbit 3D camera |
-| **`C`** or **`1`–`4`** (or bottom camera pills) | Switch between **Diorama**, **2D HD**, **Chase 3D**, and **1st-Person** |
+| **`C`** or **`1`–`4`** (or bottom camera pills) | Switch between **Diorama**, **2D HD**, **Chase 3D**, and **1st-Person** (in 3D edition) |
+| **`E`** (or top edition pills) | Switch between **3D WebGPU**, **Win95 1:1**, and **Amiga Smooth** editions |
 | **`R`** | Restart current level |
-| **`M`** | Toggle synthesized WebAudio SFX |
-| **Top Level Pill** or **Drag & Drop `.DAT` / `.CCL`** | Switch levels, enter passwords, load external level packs, or export `.CCL` |
+| **`M`** | Toggle audio (Win95 `.WAV` samples when imported, or WebAudio synth) |
+| **`Win95 Files`** or **Drag & Drop Folder/Files** | Import local `CHIPS.DAT`, `.CCL`, `CHIPS.EXE` (`OBJ32_4` + `#200` LEDs), `OBJ32_4.BMP`, and `*.WAV` files (cached locally in browser IndexedDB) |
 
 ## Project Structure
 
@@ -62,7 +68,8 @@ src/
   lib.rs          # wasm-bindgen BitsBattleEngine entry point & 110ms tick accumulator
   tiles.rs        # Tile IDs (0x00..=0x6F), directions, death autopsies, and sound cues
   dat_parser.rs   # Binary RLE .DAT / .CCL levelset decoder & encoder
-  mscc.rs         # Tick-accurate MSCC simulation (DoTick, MonsterLoop, SlipLoop, TileTable)
+  win95_res.rs    # Win16 NE CHIPS.EXE & BI_RLE4 DIB extractor + clean-room Win95 VGA & Amiga OCS atlases
+  mscc.rs         # Tick-accurate Win95 MS & Amiga/Lynx simulation (DoTick, MonsterLoop, SlipLoop)
   levels.rs       # Built-in 6-level original 3D Showcase Pack
   assets.rs       # Procedural 128x128 x 128-layer HD Albedo + PBR Normal/Roughness/Emissive generator
   physics_fx.rs   # 96x96 shallow-water wave solver, 3D debris physics, particles & decals

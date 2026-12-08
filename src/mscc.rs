@@ -244,6 +244,34 @@ pub struct Slipper {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Ruleset {
+    /// Strict `CHIPS.EXE` Windows 95 simulation: `110 ms` tick, even/odd step parity,
+    /// latch-open brown trap buttons, `0.44s` idle snap-to-South, `1.1s` MSCC clock.
+    MsWin95 = 0,
+    /// Amiga / Atari Lynx simulation: responsive `100 ms` tick (`1.00s` true clock,
+    /// parity-free 2-tick step cadence), dynamic hold-down brown trap buttons,
+    /// and persistent facing direction without idle South-snap.
+    AmigaLynx = 1,
+}
+
+impl Ruleset {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Ruleset::AmigaLynx,
+            _ => Ruleset::MsWin95,
+        }
+    }
+
+    pub fn tick_seconds(self) -> f32 {
+        match self {
+            Ruleset::MsWin95 => 0.110,
+            Ruleset::AmigaLynx => 0.100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlideWho {
     Chip = 0,
     Block = 1,
@@ -348,6 +376,7 @@ pub fn check_panel_walls(t: u8, xdir: i32, ydir: i32, is_entering: bool) -> bool
 }
 
 pub struct MsccGame {
+    pub ruleset: Ruleset,
     pub upper: [u8; BOARD_CELLS],
     pub lower: [u8; BOARD_CELLS],
     pub level_number: u16,
@@ -364,13 +393,21 @@ pub struct MsccGame {
     pub slide_dir: (i32, i32),
     pub is_buffered: bool,
     pub buffered_dir: (i32, i32),
+    pub held_dir: Option<Dir>,
     pub chip_has_moved: bool,
+    chip_cooldown: u8,
     pub have_mouse_target: bool,
     pub mouse_target: (i32, i32),
     pub idle_tick_count: u16,
     pub step_count: u32,
     pub autopsy: Autopsy,
     pub hint_visible: bool,
+    pub level_placard_visible: bool,
+    pub restart_count: u16,
+    pub melinda_count: u16,
+    pub last_level_bonus: u32,
+    pub last_time_bonus: u32,
+    pub total_score: u32,
     pub paused: bool,
     pub has_started_moving: bool, // Timer waits until first input on a freshly loaded level
     pub inv: Inventory,
@@ -391,9 +428,10 @@ pub struct MsccGame {
 impl MsccGame {
     pub fn new(seed: u16) -> Self {
         Self {
+            ruleset: Ruleset::MsWin95,
             upper: [0; BOARD_CELLS],
             lower: [0; BOARD_CELLS],
-            level_number: 1,
+            level_number: 0,
             level_title: String::new(),
             level_hint: String::new(),
             level_password: String::new(),
@@ -407,13 +445,21 @@ impl MsccGame {
             slide_dir: (0, 0),
             is_buffered: false,
             buffered_dir: (0, 0),
+            held_dir: None,
             chip_has_moved: false,
+            chip_cooldown: 0,
             have_mouse_target: false,
             mouse_target: (0, 0),
             idle_tick_count: 0,
             step_count: 0,
             autopsy: Autopsy::Alive,
             hint_visible: false,
+            level_placard_visible: true,
+            restart_count: 0,
+            melinda_count: 0,
+            last_level_bonus: 0,
+            last_time_bonus: 0,
+            total_score: 0,
             paused: false,
             has_started_moving: false,
             inv: Inventory::default(),
@@ -433,6 +479,15 @@ impl MsccGame {
 
     /// `InitBoard` (`logic.asm:687-926`) + `LoadAndStartLevel` (`seg4.asm:346`).
     pub fn load_level(&mut self, data: &LevelData) {
+        if self.level_number == data.number && self.has_started_moving && self.autopsy != Autopsy::LevelComplete {
+            self.restart_count = self.restart_count.saturating_add(1);
+            if self.step_count >= 30 {
+                self.melinda_count = self.melinda_count.saturating_add(1);
+            }
+        } else if self.level_number != data.number {
+            self.restart_count = 0;
+            self.melinda_count = 0;
+        }
         self.upper = data.upper;
         self.lower = data.lower;
         self.level_number = data.number;
@@ -449,12 +504,17 @@ impl MsccGame {
         self.slide_dir = (0, 0);
         self.is_buffered = false;
         self.buffered_dir = (0, 0);
+        self.held_dir = None;
         self.chip_has_moved = false;
+        self.chip_cooldown = 0;
         self.have_mouse_target = false;
         self.idle_tick_count = 0;
         self.step_count = 0;
         self.autopsy = Autopsy::Alive;
         self.hint_visible = false;
+        self.level_placard_visible = true;
+        self.last_level_bonus = 0;
+        self.last_time_bonus = 0;
         self.paused = false;
         self.has_started_moving = false;
         self.inv.reset(false);
@@ -516,9 +576,23 @@ impl MsccGame {
         if self.paused || self.autopsy != Autopsy::Alive {
             return;
         }
+        self.level_placard_visible = false;
         self.has_started_moving = true;
         let (dx, dy) = dir.delta();
         self.move_chip((dx, dy), true, true);
+    }
+
+    /// Update continuous held direction (`GetKeyState` / D-pad hold) without OS key-repeat lag.
+    pub fn set_held_direction(&mut self, dir: Option<Dir>) {
+        if self.paused || self.autopsy != Autopsy::Alive {
+            self.held_dir = None;
+            return;
+        }
+        if dir.is_some() {
+            self.level_placard_visible = false;
+            self.has_started_moving = true;
+        }
+        self.held_dir = dir;
     }
 
     /// Tap / click-to-walk target (`WM_LBUTTONDOWN`).
@@ -526,13 +600,14 @@ impl MsccGame {
         if self.paused || self.autopsy != Autopsy::Alive || !in_bounds(tx, ty) {
             return;
         }
+        self.level_placard_visible = false;
         self.has_started_moving = true;
         self.have_mouse_target = true;
         self.mouse_target = (tx, ty);
         self.is_buffered = false;
     }
 
-    /// Advance one authentic 110 ms MSCC tick (`movement.asm:DoTick`).
+    /// Advance one deterministic tick (`110 ms` in `MsWin95`, `100 ms` in `AmigaLynx`).
     pub fn step_tick(&mut self) {
         if self.paused || !self.has_started_moving || self.autopsy != Autopsy::Alive {
             return;
@@ -540,56 +615,107 @@ impl MsccGame {
         self.current_tick = self.current_tick.wrapping_add(1);
         let tick = self.current_tick;
 
-        if (tick & 1) == 0 {
-            // === EVEN TICK PHASE 1: Chip voluntary / buffered / mouse / idle ===
-            if !self.is_sliding {
-                if self.chip_has_moved {
-                    self.chip_has_moved = false;
-                } else if self.is_buffered {
-                    let bdir = self.buffered_dir;
-                    if self.autopsy == Autopsy::Alive {
-                        self.move_chip(bdir, true, true);
+        match self.ruleset {
+            Ruleset::MsWin95 => {
+                if (tick & 1) == 0 {
+                    // === EVEN TICK PHASE 1: Chip voluntary / buffered / held / mouse / idle ===
+                    if !self.is_sliding {
+                        if self.chip_has_moved {
+                            self.chip_has_moved = false;
+                        } else if self.is_buffered {
+                            let bdir = self.buffered_dir;
+                            self.is_buffered = false;
+                            self.have_mouse_target = false;
+                            if self.autopsy == Autopsy::Alive {
+                                self.move_chip(bdir, true, true);
+                                self.chip_has_moved = false;
+                            }
+                        } else if let Some(hdir) = self.held_dir {
+                            self.have_mouse_target = false;
+                            if self.autopsy == Autopsy::Alive {
+                                self.move_chip(hdir.delta(), true, true);
+                                self.chip_has_moved = false;
+                            }
+                        } else if self.have_mouse_target {
+                            self.do_mouse_step_even_tick();
+                        } else {
+                            let prev_idle = self.idle_tick_count;
+                            self.idle_tick_count = self.idle_tick_count.saturating_add(1);
+                            if prev_idle >= 2 {
+                                let cidx = idx_of(self.chip_x, self.chip_y);
+                                let up = self.upper[cidx];
+                                if up != tile::CHIP_S && up != tile::SWIM_S {
+                                    self.upper[cidx] = if self.lower[cidx] == tile::WATER {
+                                        tile::SWIM_S
+                                    } else {
+                                        tile::CHIP_S
+                                    };
+                                    self.chip_dir = Dir::South;
+                                }
+                            }
+                        }
                     }
-                    self.is_buffered = false;
-                    self.have_mouse_target = false;
-                } else if self.have_mouse_target {
-                    self.do_mouse_step_even_tick();
+
+                    // === EVEN TICK PHASE 2: Non-slipping Monsters ===
+                    if self.autopsy == Autopsy::Alive && !self.monsters.is_empty() {
+                        let is_even_turn = (tick & 3) == 0;
+                        self.monster_loop(is_even_turn);
+                        if self.autopsy != Autopsy::Alive && self.autopsy != Autopsy::LevelComplete
+                        {
+                            self.held_dir = None;
+                            self.pending_sfx.push(SoundEffect::ChipDeath);
+                            return;
+                        }
+                    }
                 } else {
-                    let prev_idle = self.idle_tick_count;
-                    self.idle_tick_count = self.idle_tick_count.saturating_add(1);
-                    if prev_idle >= 2 {
-                        let cidx = idx_of(self.chip_x, self.chip_y);
-                        let up = self.upper[cidx];
-                        if up != tile::CHIP_S && up != tile::SWIM_S {
-                            self.upper[cidx] = if self.lower[cidx] == tile::WATER {
-                                tile::SWIM_S
-                            } else {
-                                tile::CHIP_S
-                            };
-                            self.chip_dir = Dir::South;
+                    // === ODD TICK PHASE 1b: Buffered keystroke ===
+                    if self.is_buffered && !self.is_sliding && !self.chip_has_moved {
+                        let bdir = self.buffered_dir;
+                        if self.autopsy == Autopsy::Alive {
+                            self.move_chip(bdir, true, true);
+                        }
+                        self.is_buffered = false;
+                        self.have_mouse_target = false;
+                    }
+                }
+            }
+            Ruleset::AmigaLynx => {
+                // Parity-free 2-tick step cadence without odd/even stutter!
+                self.chip_cooldown = self.chip_cooldown.saturating_sub(1);
+                if self.chip_cooldown == 0 {
+                    self.chip_has_moved = false;
+                }
+                if !self.is_sliding && self.chip_cooldown == 0 {
+                    if self.is_buffered {
+                        let bdir = self.buffered_dir;
+                        self.is_buffered = false;
+                        self.have_mouse_target = false;
+                        if self.autopsy == Autopsy::Alive {
+                            self.move_chip(bdir, true, true);
+                        }
+                    } else if let Some(hdir) = self.held_dir {
+                        self.have_mouse_target = false;
+                        if self.autopsy == Autopsy::Alive {
+                            self.move_chip(hdir.delta(), true, true);
+                        }
+                    } else if self.have_mouse_target {
+                        self.do_mouse_step_even_tick();
+                        if (self.chip_x, self.chip_y) != self.mouse_target {
+                            self.chip_cooldown = 2;
+                            self.chip_has_moved = true;
                         }
                     }
                 }
-            }
 
-            // === EVEN TICK PHASE 2: Non-slipping Monsters ===
-            if self.autopsy == Autopsy::Alive && !self.monsters.is_empty() {
-                let is_even_turn = (tick & 3) == 0;
-                self.monster_loop(is_even_turn);
-                if self.autopsy != Autopsy::Alive && self.autopsy != Autopsy::LevelComplete {
-                    self.pending_sfx.push(SoundEffect::ChipDeath);
-                    return;
+                if (tick & 1) == 0 && self.autopsy == Autopsy::Alive && !self.monsters.is_empty() {
+                    let is_even_turn = (tick & 3) == 0;
+                    self.monster_loop(is_even_turn);
+                    if self.autopsy != Autopsy::Alive && self.autopsy != Autopsy::LevelComplete {
+                        self.held_dir = None;
+                        self.pending_sfx.push(SoundEffect::ChipDeath);
+                        return;
+                    }
                 }
-            }
-        } else {
-            // === ODD TICK PHASE 1b: Buffered keystroke ===
-            if self.is_buffered && !self.is_sliding && !self.chip_has_moved {
-                let bdir = self.buffered_dir;
-                if self.autopsy == Autopsy::Alive {
-                    self.move_chip(bdir, true, true);
-                }
-                self.is_buffered = false;
-                self.have_mouse_target = false;
             }
         }
 
@@ -631,6 +757,11 @@ impl MsccGame {
                 }
                 self.is_buffered = false;
                 self.have_mouse_target = false;
+            } else if let Some(hdir) = self.held_dir {
+                let hd = hdir.delta();
+                if !(self.is_sliding && hd == self.slide_dir) {
+                    self.move_chip(hd, true, true);
+                }
             } else if self.have_mouse_target {
                 self.do_mouse_step_after_sliding();
             }
@@ -812,13 +943,32 @@ impl MsccGame {
     }
 
     fn is_trap_closed(&self, tx: i32, ty: i32) -> bool {
-        match self
-            .trap_list
-            .iter()
-            .position(|c| c.trap_x as i32 == tx && c.trap_y as i32 == ty)
-        {
-            None => true,
-            Some(idx) => self.trap_list[idx].flag == 1,
+        match self.ruleset {
+            Ruleset::MsWin95 => match self
+                .trap_list
+                .iter()
+                .position(|c| c.trap_x as i32 == tx && c.trap_y as i32 == ty)
+            {
+                None => true,
+                Some(idx) => self.trap_list[idx].flag == 1,
+            },
+            Ruleset::AmigaLynx => {
+                // Amiga / Lynx dynamic hold-button rule: trap is open iff at least one
+                // connected brown TrapButton currently has an entity standing on it!
+                let mut found_any = false;
+                for c in &self.trap_list {
+                    if c.trap_x as i32 == tx && c.trap_y as i32 == ty {
+                        found_any = true;
+                        let bx = c.button_x as i32;
+                        let by = c.button_y as i32;
+                        if in_bounds(bx, by) && self.upper[idx_of(bx, by)] != tile::TRAP_BUTTON {
+                            return false;
+                        }
+                    }
+                }
+                let _ = found_any;
+                true
+            }
         }
     }
 
@@ -1472,6 +1622,9 @@ impl MsccGame {
             }
             self.is_buffered = false;
             self.chip_has_moved = true;
+            if self.ruleset == Ruleset::AmigaLynx {
+                self.chip_cooldown = 2;
+            }
         }
         self.idle_tick_count = 0;
 
@@ -1715,6 +1868,17 @@ impl MsccGame {
         if self.lower[idx_of(dest.0, dest.1)] == tile::EXIT {
             self.upper[idx_of(dest.0, dest.1)] = tile::CHIP_EXIT;
             self.autopsy = Autopsy::LevelComplete;
+            self.held_dir = None;
+            // Classic Win95 CHIPS.EXE score formula (`seg4.asm:LevelCompleted`):
+            // LevelBonus = (LevelNumber * 500) * max(1.0 - 0.2 * Restarts, 0.2), TimeBonus = TimeLeft * 10
+            let scale_tenths = 10u32
+                .saturating_sub((self.restart_count as u32) * 2)
+                .max(2);
+            self.last_level_bonus = ((self.level_number.max(1) as u32) * 500 * scale_tenths) / 10;
+            self.last_time_bonus = (self.time_remaining as u32) * 10;
+            self.total_score = self
+                .total_score
+                .saturating_add(self.last_level_bonus + self.last_time_bonus);
             self.pending_sfx.push(SoundEffect::LevelComplete);
             self.pending_fx.push(FxEvent::LevelWon {
                 x: dest.0,
@@ -2455,5 +2619,71 @@ mod tests {
         game.step_tick(); // Slides North off Teleport (8,8) onto Floor (8,7) and stops sliding!
         assert_eq!((game.chip_x, game.chip_y), (8, 7));
         assert!(!game.is_sliding);
+    }
+
+    #[test]
+    fn test_win95_vs_amiga_lynx_trap_rules_and_scoring() {
+        let mut lvl = LevelData::default();
+        lvl.number = 4;
+        lvl.time_limit = 120;
+        lvl.upper[idx_of(2, 2)] = tile::CHIP_E;
+        lvl.upper[idx_of(3, 2)] = tile::TRAP;
+        lvl.upper[idx_of(4, 2)] = tile::EXIT;
+        // Connected brown TrapButton at (5, 5)
+        lvl.upper[idx_of(5, 5)] = tile::TRAP_BUTTON;
+        lvl.traps.push(TrapConnection {
+            button_x: 5,
+            button_y: 5,
+            trap_x: 3,
+            trap_y: 2,
+            flag: 0,
+        });
+
+        // 1. Win95 MS rules: Trap latches open after button is pressed and vacated!
+        let mut game_ms = MsccGame::new(1);
+        game_ms.ruleset = Ruleset::MsWin95;
+        game_ms.load_level(&lvl);
+        assert!(game_ms.level_placard_visible);
+
+        // Chip steps onto Trap (3,2) while (5,5) is uncovered -> trapped!
+        game_ms.input_direction(Dir::East);
+        assert!(!game_ms.level_placard_visible);
+        assert_eq!((game_ms.chip_x, game_ms.chip_y), (3, 2));
+        game_ms.chip_has_moved = false;
+        game_ms.input_direction(Dir::East);
+        assert_eq!((game_ms.chip_x, game_ms.chip_y), (3, 2), "trapped on closed trap");
+
+        // Simulate pressing TrapButton (5,5) and immediately uncovering it (Upper stays TRAP_BUTTON):
+        // Under Win95 MS rules, press_trap_button latches flag=0 so Chip can still escape!
+        game_ms.press_trap_button(5, 5);
+        assert_eq!(game_ms.upper[idx_of(5, 5)], tile::TRAP_BUTTON);
+        game_ms.chip_has_moved = false;
+        game_ms.input_direction(Dir::East); // Steps onto EXIT (4,2)!
+        assert_eq!(game_ms.autopsy, Autopsy::LevelComplete);
+        assert_eq!(game_ms.last_level_bonus, 4 * 500);
+        assert_eq!(game_ms.last_time_bonus, 120 * 10);
+        assert_eq!(game_ms.total_score, 3200);
+
+        // 2. Amiga / Lynx rules: Trap dynamically closes when brown button is uncovered,
+        //    and dynamically opens while an entity stands on the brown button!
+        let mut game_amiga = MsccGame::new(1);
+        game_amiga.ruleset = Ruleset::AmigaLynx;
+        game_amiga.load_level(&lvl);
+        game_amiga.input_direction(Dir::East); // Onto Trap (3,2)
+        assert_eq!((game_amiga.chip_x, game_amiga.chip_y), (3, 2));
+
+        // Even if press_trap_button fired earlier, if (5,5) is uncovered, Amiga trap stays CLOSED!
+        game_amiga.press_trap_button(5, 5);
+        game_amiga.chip_has_moved = false;
+        game_amiga.chip_cooldown = 0;
+        game_amiga.input_direction(Dir::East);
+        assert_eq!((game_amiga.chip_x, game_amiga.chip_y), (3, 2), "Amiga trap must close when button uncovered");
+
+        // Place a Block on brown button (5,5) -> Amiga trap immediately opens!
+        game_amiga.upper[idx_of(5, 5)] = tile::BLOCK;
+        game_amiga.chip_has_moved = false;
+        game_amiga.chip_cooldown = 0;
+        game_amiga.input_direction(Dir::East);
+        assert_eq!(game_amiga.autopsy, Autopsy::LevelComplete);
     }
 }

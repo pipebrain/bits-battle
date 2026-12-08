@@ -75,7 +75,7 @@ button {
 }
 
 button:active {
-  transform: scale(0.95);
+  transform: scale(0.96);
 }
 
 button:focus-visible,
@@ -84,12 +84,42 @@ input:focus-visible {
   outline-offset: 2px;
 }
 
+/* ============================================================================
+   Main Stage & Edition Backgrounds (0 = 3D WebGPU, 1 = Win95 1:1, 2 = Amiga)
+   ============================================================================ */
 .hud-shell {
   position: relative;
   inline-size: 100dvw;
   block-size: 100dvh;
   container: hud / inline-size;
   overflow: clip;
+}
+
+/* Classic Editions use clean non-overlapping vertical flex staging */
+.hud-shell[data-edition="1"],
+.hud-shell[data-edition="2"] {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+}
+
+/* Authentic Windows 95 Teal Desktop (#008080) */
+.hud-shell[data-edition="1"] {
+  background: #008080;
+}
+
+/* Authentic 1990 Amiga OCS Copper-Gradient Backdrop */
+.hud-shell[data-edition="2"] {
+  background:
+    repeating-linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.018) 0px,
+      rgba(255, 255, 255, 0.018) 1px,
+      transparent 1px,
+      transparent 3px
+    ),
+    linear-gradient(180deg, #0b1022 0%, #141d38 52%, #24182e 82%, #110d1c 100%);
 }
 
 #gpuCanvas {
@@ -100,31 +130,134 @@ input:focus-visible {
   touch-action: none;
 }
 
-/* Top Safe-Area Dock (stacks HUD & Inventory cleanly at all widths, preventing 390px overlap) */
+.hud-shell[data-edition="1"] #gpuCanvas,
+.hud-shell[data-edition="2"] #gpuCanvas {
+  image-rendering: pixelated;
+}
+
+/* ============================================================================
+   Universal Top Dock + Edition / Ruleset Switcher
+   ============================================================================ */
 .top-dock {
   position: fixed;
   top: 0;
   left: 0;
   right: 0;
-  z-index: 10;
+  z-index: 14;
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 0.35rem;
-  padding-top: max(0.55rem, env(safe-area-inset-top, 0px));
-  padding-left: max(0.65rem, env(safe-area-inset-left, 0px));
-  padding-right: max(0.65rem, env(safe-area-inset-right, 0px));
-  padding-bottom: 0.45rem;
-  background: linear-gradient(180deg, rgba(6, 10, 20, 0.88) 0%, rgba(6, 10, 20, 0) 100%);
+  gap: 0.32rem;
+  padding-top: max(0.45rem, env(safe-area-inset-top, 0px));
+  padding-left: max(0.6rem, env(safe-area-inset-left, 0px));
+  padding-right: max(0.6rem, env(safe-area-inset-right, 0px));
+  padding-bottom: 0.35rem;
+  background: linear-gradient(180deg, rgba(6, 10, 20, 0.9) 0%, rgba(6, 10, 20, 0) 100%);
   pointer-events: none;
 }
 
+.hud-shell[data-edition="1"] .top-dock,
+.hud-shell[data-edition="2"] .top-dock {
+  position: relative;
+  inline-size: 100%;
+  flex: 0 0 auto;
+  background: rgba(6, 10, 18, 0.55);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(8px);
+}
+
+.hud-shell[data-edition="1"] .top-hud,
+.hud-shell[data-edition="1"] .inventory-strip,
+.hud-shell[data-edition="2"] .top-hud,
+.hud-shell[data-edition="2"] .inventory-strip {
+  display: none;
+}
+
+.edition-bar {
+  pointer-events: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+}
+
+.edition-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 0.2rem;
+  border-radius: var(--radius-pill);
+  background: rgba(8, 12, 22, 0.84);
+  border: 1px solid rgba(130, 185, 255, 0.24);
+}
+
+.edition-pill {
+  padding: 0.26rem 0.62rem;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: transparent;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--text-dim);
+  min-block-size: calc(var(--target-size) - 6px);
+}
+
+.edition-pill[aria-pressed="true"] {
+  background: linear-gradient(135deg, #1ea7ff, #2ef29c);
+  color: #03131d;
+}
+
+.hud-shell[data-edition="1"] .edition-pill[aria-pressed="true"] {
+  background: #c0c0c0;
+  color: #000080;
+  box-shadow: inset 1px 1px 0 #ffffff, inset -1px -1px 0 #404040;
+}
+
+.hud-shell[data-edition="2"] .edition-pill[aria-pressed="true"] {
+  background: linear-gradient(135deg, #e88a2a, #ffd166);
+  color: #1a0f04;
+}
+
+.edition-right {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.ruleset-pill {
+  padding: 0.26rem 0.6rem;
+  border-radius: var(--radius-pill);
+  font-size: 0.74rem;
+  background: rgba(12, 18, 32, 0.84);
+  border: 1px solid rgba(130, 185, 255, 0.26);
+  color: var(--text-dim);
+  min-block-size: calc(var(--target-size) - 6px);
+}
+
+.ruleset-pill strong {
+  color: var(--accent-amber);
+}
+
+.import-pill {
+  color: var(--text-main);
+  font-weight: 650;
+}
+
+.import-pill[data-authentic="true"] {
+  border-color: var(--accent-emerald);
+  color: var(--accent-emerald);
+}
+
+/* ============================================================================
+   3D WebGPU HUD & Inventory Strip
+   ============================================================================ */
 .top-hud {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.45rem;
+  gap: 0.4rem;
 }
 
 .top-hud > * {
@@ -139,8 +272,8 @@ input:focus-visible {
 .pill-btn {
   display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.35rem 0.75rem;
+  gap: 0.48rem;
+  padding: 0.32rem 0.72rem;
   border-radius: var(--radius-pill);
   backdrop-filter: blur(12px);
   max-inline-size: 100%;
@@ -150,27 +283,27 @@ input:focus-visible {
   background: linear-gradient(135deg, #1ea7ff, #2ef29c);
   color: #04121d;
   font-weight: 800;
-  font-size: 0.78rem;
-  padding: 0.16rem 0.48rem;
+  font-size: 0.76rem;
+  padding: 0.14rem 0.46rem;
   border-radius: var(--radius-pill);
 }
 
 .level-name {
   font-weight: 650;
-  font-size: clamp(0.84rem, 0.78rem + 0.4vw, 1.02rem);
+  font-size: clamp(0.82rem, 0.76rem + 0.38vw, 1rem);
 }
 
 .counters-group {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: 0.38rem;
 }
 
 .stat-chip {
   display: inline-flex;
   align-items: center;
-  gap: 0.32rem;
-  padding: 0.32rem 0.65rem;
+  gap: 0.3rem;
+  padding: 0.28rem 0.62rem;
   border-radius: var(--radius-pill);
   background: var(--glass-bg);
   border: 1px solid var(--glass-border);
@@ -194,7 +327,7 @@ input:focus-visible {
 }
 
 .stat-val {
-  font-size: clamp(0.92rem, 0.85rem + 0.35vw, 1.1rem);
+  font-size: clamp(0.9rem, 0.84rem + 0.32vw, 1.08rem);
 }
 
 .time-stat[data-low="true"] {
@@ -205,7 +338,7 @@ input:focus-visible {
 .actions-group {
   display: flex;
   align-items: center;
-  gap: 0.35rem;
+  gap: 0.32rem;
 }
 
 .icon-btn {
@@ -213,21 +346,20 @@ input:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 0.35rem 0.58rem;
+  padding: 0.32rem 0.56rem;
   border-radius: 12px;
   backdrop-filter: blur(12px);
   font-weight: 700;
-  font-size: 0.88rem;
+  font-size: 0.86rem;
 }
 
-/* Inventory Strip */
 .inventory-strip {
   align-self: flex-start;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.28rem;
-  padding: 0.3rem 0.45rem;
+  gap: 0.26rem;
+  padding: 0.26rem 0.42rem;
   border-radius: 14px;
   background: rgba(10, 15, 28, 0.68);
   border: 1px solid rgba(120, 175, 255, 0.16);
@@ -239,9 +371,9 @@ input:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 0.15rem;
-  padding: 0.16rem 0.36rem;
+  padding: 0.14rem 0.34rem;
   border-radius: 8px;
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 700;
   opacity: 0.26;
   transition: opacity 0.2s ease, transform 0.2s ease;
@@ -265,10 +397,513 @@ input:focus-visible {
   margin: 0 0.1rem;
 }
 
-/* Hint Toast */
+/* ============================================================================
+   Board Window: Full-Bleed in 3D (edition=0), Classic Framed in Win95 & Amiga
+   ============================================================================ */
+.hud-shell[data-edition="0"] .board-window {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+}
+
+.hud-shell[data-edition="0"] .classic-titlebar,
+.hud-shell[data-edition="0"] .classic-menubar,
+.hud-shell[data-edition="0"] .classic-sidebar,
+.hud-shell[data-edition="0"] .win95-placard {
+  display: none !important;
+}
+
+.hud-shell[data-edition="0"] .classic-client,
+.hud-shell[data-edition="0"] .viewport-frame {
+  inline-size: 100%;
+  block-size: 100%;
+}
+
+/* Shared Classic Window Geometry (Win95 & Amiga) */
+.hud-shell[data-edition="1"] .board-window,
+.hud-shell[data-edition="2"] .board-window {
+  position: relative;
+  z-index: 5;
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  max-inline-size: calc(100dvw - 12px);
+  margin: auto 0;
+}
+
+/* --- EDITION 1: Authentic Windows 95 WEP (#C0C0C0 3D Beveled Window) --- */
+.hud-shell[data-edition="1"] .board-window {
+  background: #c0c0c0;
+  color: #000000;
+  padding: 3px;
+  border-top: 2px solid #ffffff;
+  border-left: 2px solid #ffffff;
+  border-right: 2px solid #000000;
+  border-bottom: 2px solid #000000;
+  box-shadow:
+    inset 1px 1px 0 #dfdfdf,
+    inset -1px -1px 0 #808080,
+    0 12px 32px rgba(0, 0, 0, 0.45);
+  font-family: "MS Sans Serif", "Tahoma", "Segoe UI", sans-serif;
+}
+
+.hud-shell[data-edition="1"] .classic-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 2px 4px;
+  background: linear-gradient(90deg, #000080 0%, #1084d0 100%);
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 0.8rem;
+}
+
+/* --- EDITION 2: Authentic 1990 Amiga OCS/ECS Steel & Copper Bezel --- */
+.hud-shell[data-edition="2"] .board-window {
+  background: linear-gradient(180deg, #27324b 0%, #192133 100%);
+  color: #f4f0e6;
+  padding: 5px;
+  border-radius: 6px;
+  border-top: 2px solid #758eb7;
+  border-left: 2px solid #5a729c;
+  border-right: 2px solid #0c101b;
+  border-bottom: 2px solid #0c101b;
+  box-shadow:
+    0 0 0 1px #d9822b,
+    0 16px 40px rgba(0, 0, 0, 0.68);
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+.hud-shell[data-edition="2"] .classic-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 3px 7px;
+  background: linear-gradient(90deg, #b85d18 0%, #e69a38 48%, #8f3e10 100%);
+  color: #160c03;
+  font-weight: 800;
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  border-bottom: 2px solid #2b1404;
+}
+
+.classic-title-left {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-inline-size: 0;
+}
+
+.classic-window-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.classic-caption-btns {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.classic-cap-btn {
+  min-inline-size: 22px;
+  min-block-size: 20px;
+  padding: 0 5px;
+  border-radius: 0;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.hud-shell[data-edition="1"] .classic-cap-btn {
+  background: #c0c0c0;
+  color: #000000;
+  border-top: 1px solid #ffffff;
+  border-left: 1px solid #ffffff;
+  border-right: 1px solid #000000;
+  border-bottom: 1px solid #000000;
+  box-shadow: inset -1px -1px 0 #808080;
+}
+
+.hud-shell[data-edition="2"] .classic-cap-btn {
+  background: #232d44;
+  color: #ffd166;
+  border: 1px solid #596f96;
+  border-radius: 3px;
+}
+
+/* Classic Menu Bar */
+.classic-menubar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 3px;
+}
+
+.hud-shell[data-edition="1"] .classic-menubar {
+  background: #c0c0c0;
+  border-bottom: 1px solid #808080;
+}
+
+.hud-shell[data-edition="2"] .classic-menubar {
+  background: #1a2338;
+  border-bottom: 1px solid #3c4f73;
+}
+
+.classic-menu-item {
+  border-radius: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 2px 7px;
+  font-size: 0.76rem;
+  min-block-size: 26px;
+  min-inline-size: auto;
+}
+
+.hud-shell[data-edition="1"] .classic-menu-item {
+  color: #000000;
+}
+
+.hud-shell[data-edition="1"] .classic-menu-item:hover {
+  background: #000080;
+  color: #ffffff;
+}
+
+.hud-shell[data-edition="2"] .classic-menu-item {
+  color: #cde0ff;
+}
+
+.hud-shell[data-edition="2"] .classic-menu-item:hover {
+  background: rgba(232, 138, 42, 0.25);
+  color: #ffd166;
+}
+
+/* Classic Client Area: Mobile Portrait Stacked -> Wide Container Side-by-Side */
+.hud-shell[data-edition="1"] .classic-client,
+.hud-shell[data-edition="2"] .classic-client {
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+}
+
+/* Sunken 9x9 Playfield Frame */
+.hud-shell[data-edition="1"] .viewport-frame,
+.hud-shell[data-edition="2"] .viewport-frame {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  inline-size: min(calc(100dvw - 32px), calc(100dvh - 25.5rem), 26rem);
+}
+
+.hud-shell[data-edition="1"] .viewport-frame {
+  border-top: 3px solid #808080;
+  border-left: 3px solid #808080;
+  border-right: 3px solid #ffffff;
+  border-bottom: 3px solid #ffffff;
+  box-shadow: inset 1px 1px 0 #000000;
+  background: #808080;
+}
+
+.hud-shell[data-edition="2"] .viewport-frame {
+  border: 3px solid #0c111d;
+  box-shadow:
+    0 0 0 1px #5c749e,
+    inset 0 0 12px rgba(0, 0, 0, 0.75);
+  background: #0e1320;
+}
+
+/* Authentic Floating Win95 Level / Password Placard */
+.win95-placard {
+  position: absolute;
+  left: 50%;
+  bottom: 10%;
+  transform: translateX(-50%);
+  z-index: 6;
+  inline-size: 84%;
+  background: #c0c0c0;
+  color: #000000;
+  padding: 3px;
+  border-top: 2px solid #ffffff;
+  border-left: 2px solid #ffffff;
+  border-right: 2px solid #000000;
+  border-bottom: 2px solid #000000;
+  box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.55);
+  text-align: center;
+  cursor: pointer;
+}
+
+.win95-placard[hidden] {
+  display: none;
+}
+
+.placard-inner {
+  padding: 6px 8px;
+  border-top: 1px solid #808080;
+  border-left: 1px solid #808080;
+  border-right: 1px solid #ffffff;
+  border-bottom: 1px solid #ffffff;
+}
+
+.placard-level {
+  font-weight: 800;
+  font-size: 0.85rem;
+  color: #000080;
+}
+
+.placard-title {
+  font-weight: 800;
+  font-size: 0.88rem;
+  margin: 2px 0;
+  color: #000000;
+}
+
+.placard-pw {
+  font-weight: 700;
+  font-size: 0.78rem;
+  color: #800000;
+}
+
+/* Classic Sidebar (Win95 INFOWND / Amiga Status Deck) */
+.classic-sidebar {
+  inline-size: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 5px;
+}
+
+.hud-shell[data-edition="1"] .classic-sidebar {
+  background: #c0c0c0;
+  border-top: 2px solid #808080;
+  border-left: 2px solid #808080;
+  border-right: 2px solid #ffffff;
+  border-bottom: 2px solid #ffffff;
+}
+
+.hud-shell[data-edition="2"] .classic-sidebar {
+  background: #141c2e;
+  border: 1px solid #485e85;
+  border-radius: 4px;
+}
+
+.classic-counters-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  gap: 6px;
+}
+
+.led-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.led-caption {
+  font-size: 0.64rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.hud-shell[data-edition="1"] .led-caption {
+  color: #000000;
+}
+
+.hud-shell[data-edition="2"] .led-caption {
+  color: #ffd166;
+}
+
+.led-bezel {
+  background: #000000;
+  padding: 2px 3px;
+  border-top: 2px solid #808080;
+  border-left: 2px solid #808080;
+  border-right: 2px solid #ffffff;
+  border-bottom: 2px solid #ffffff;
+  line-height: 0;
+}
+
+.hud-shell[data-edition="2"] .led-bezel {
+  border-color: #090d16 #485e85 #485e85 #090d16;
+}
+
+.led-bezel canvas {
+  display: block;
+  inline-size: 51px;
+  block-size: 23px;
+  image-rendering: pixelated;
+}
+
+/* Classic 8-Slot Inventory Grid */
+.classic-inv-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 2px;
+  padding: 3px;
+}
+
+.hud-shell[data-edition="1"] .classic-inv-grid {
+  background: #c0c0c0;
+  border-top: 2px solid #808080;
+  border-left: 2px solid #808080;
+  border-right: 2px solid #ffffff;
+  border-bottom: 2px solid #ffffff;
+}
+
+.hud-shell[data-edition="2"] .classic-inv-grid {
+  background: #0e1424;
+  border: 1px solid #394b6d;
+}
+
+.classic-inv-grid[hidden],
+.classic-hint-box[hidden] {
+  display: none;
+}
+
+.classic-slot {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  min-block-size: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.85rem;
+  opacity: 0.2;
+}
+
+.hud-shell[data-edition="1"] .classic-slot {
+  background: #c0c0c0;
+  border-top: 1px solid #dfdfdf;
+  border-left: 1px solid #dfdfdf;
+  border-right: 1px solid #808080;
+  border-bottom: 1px solid #808080;
+}
+
+.hud-shell[data-edition="2"] .classic-slot {
+  background: #1b253b;
+  border: 1px solid #2e3d5c;
+}
+
+.classic-slot[data-active="true"] {
+  opacity: 1;
+}
+
+.c-key-blue { filter: hue-rotate(175deg) saturate(1.8); }
+.c-key-red { filter: hue-rotate(315deg) saturate(2.1); }
+.c-key-green { filter: hue-rotate(85deg) saturate(1.8); }
+
+.c-cnt {
+  position: absolute;
+  right: 1px;
+  bottom: 0;
+  font-size: 0.6rem;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.hud-shell[data-edition="1"] .c-cnt {
+  color: #000080;
+}
+
+.hud-shell[data-edition="2"] .c-cnt {
+  color: #ffd166;
+}
+
+.classic-hint-box {
+  padding: 6px;
+  font-size: 0.76rem;
+  line-height: 1.3;
+  max-block-size: 7.5rem;
+  overflow-y: auto;
+}
+
+.hud-shell[data-edition="1"] .classic-hint-box {
+  background: #000000;
+  color: #00ff00;
+  border-top: 2px solid #808080;
+  border-left: 2px solid #808080;
+  border-right: 2px solid #ffffff;
+  border-bottom: 2px solid #ffffff;
+}
+
+.hud-shell[data-edition="2"] .classic-hint-box {
+  background: #0a101d;
+  color: #5eead4;
+  border: 1px solid #e88a2a;
+}
+
+.classic-score-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 2px 4px;
+}
+
+.hud-shell[data-edition="1"] .classic-score-bar {
+  color: #000080;
+}
+
+.hud-shell[data-edition="2"] .classic-score-bar {
+  color: #ffd166;
+}
+
+/* ============================================================================
+   Desktop / Tablet Container Adaptation: Authentic Side-by-Side Win95 Window!
+   ============================================================================ */
+@container hud (inline-size > 40rem) {
+  .stat-label {
+    display: inline;
+  }
+
+  .hud-shell[data-edition="1"] .classic-client,
+  .hud-shell[data-edition="2"] .classic-client {
+    flex-direction: row;
+    align-items: stretch;
+    gap: 10px;
+    padding: 10px;
+  }
+
+  .hud-shell[data-edition="1"] .viewport-frame,
+  .hud-shell[data-edition="2"] .viewport-frame {
+    inline-size: min(calc(100dvh - 14.5rem), 28rem);
+  }
+
+  .hud-shell[data-edition="1"] .classic-sidebar,
+  .hud-shell[data-edition="2"] .classic-sidebar {
+    inline-size: 10.5rem;
+    justify-content: space-between;
+    padding: 8px;
+  }
+
+  .classic-counters-row {
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .classic-inv-grid {
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+  }
+
+  .dpad-cluster {
+    grid-template-columns: repeat(3, 3.5rem);
+    grid-template-rows: repeat(3, 3.5rem);
+  }
+}
+
+/* ============================================================================
+   Hint Banner, Outcome Card & Boot Overlay
+   ============================================================================ */
 .hint-banner {
   position: fixed;
-  top: calc(max(0.55rem, env(safe-area-inset-top, 0px)) + 7.4rem);
+  top: calc(max(0.55rem, env(safe-area-inset-top, 0px)) + 9.2rem);
   left: 50%;
   transform: translateX(-50%);
   z-index: 12;
@@ -279,6 +914,11 @@ input:focus-visible {
   border: 1px solid rgba(56, 226, 255, 0.5);
   backdrop-filter: blur(14px);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+.hud-shell[data-edition="1"] .hint-banner,
+.hud-shell[data-edition="2"] .hint-banner {
+  display: none !important;
 }
 
 .hint-tag {
@@ -294,7 +934,6 @@ input:focus-visible {
   line-height: 1.38;
 }
 
-/* Outcome Card */
 .outcome-card {
   position: fixed;
   top: 46%;
@@ -302,30 +941,66 @@ input:focus-visible {
   transform: translate(-50%, -50%);
   z-index: 18;
   inline-size: min(90dvw, 24rem);
-  padding: 1.25rem;
+  padding: 1.2rem;
   border-radius: 20px;
-  background: rgba(12, 18, 32, 0.94);
+  background: rgba(12, 18, 32, 0.95);
   border: 1px solid rgba(56, 226, 255, 0.42);
   backdrop-filter: blur(18px);
   box-shadow: 0 20px 48px rgba(0, 0, 0, 0.65);
   text-align: center;
 }
 
+/* Classic Win95 Dialog styling when Outcome appears in Win95 mode! */
+.hud-shell[data-edition="1"] .outcome-card {
+  border-radius: 0;
+  background: #c0c0c0;
+  color: #000000;
+  border-top: 2px solid #ffffff;
+  border-left: 2px solid #ffffff;
+  border-right: 2px solid #000000;
+  border-bottom: 2px solid #000000;
+  box-shadow: inset 1px 1px 0 #dfdfdf, inset -1px -1px 0 #808080, 4px 4px 0 rgba(0, 0, 0, 0.45);
+}
+
+.hud-shell[data-edition="1"] .outcome-card p {
+  color: #111111;
+}
+
+.hud-shell[data-edition="1"] .outcome-card button {
+  border-radius: 0;
+  background: #c0c0c0;
+  color: #000000;
+  border-top: 2px solid #ffffff;
+  border-left: 2px solid #ffffff;
+  border-right: 2px solid #000000;
+  border-bottom: 2px solid #000000;
+}
+
 .outcome-card h2 {
-  font-size: clamp(1.15rem, 1rem + 0.8vw, 1.45rem);
-  margin-bottom: 0.45rem;
+  font-size: clamp(1.12rem, 1rem + 0.7vw, 1.4rem);
+  margin-bottom: 0.4rem;
 }
 
 .outcome-card p {
   color: var(--text-dim);
-  font-size: 0.92rem;
-  margin-bottom: 1rem;
+  font-size: 0.9rem;
+  margin-bottom: 0.65rem;
+}
+
+.outcome-score {
+  font-weight: 700;
+  color: var(--accent-emerald) !important;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-shell[data-edition="1"] .outcome-score {
+  color: #000080 !important;
 }
 
 .outcome-actions {
   display: flex;
   justify-content: center;
-  gap: 0.6rem;
+  gap: 0.55rem;
   flex-wrap: wrap;
 }
 
@@ -334,7 +1009,7 @@ input:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 0.4rem;
-  padding: 0.55rem 1rem;
+  padding: 0.52rem 0.95rem;
   border-radius: 12px;
   background: linear-gradient(135deg, #1ea7ff, #22d896);
   color: #04131e;
@@ -347,7 +1022,7 @@ input:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 0.35rem;
-  padding: 0.5rem 0.85rem;
+  padding: 0.48rem 0.82rem;
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.08);
 }
@@ -383,7 +1058,9 @@ input:focus-visible {
   line-height: 1.45;
 }
 
-/* Mobile-First Bottom Touch Deck */
+/* ============================================================================
+   Mobile-First Bottom Touch Deck & Adaptive D-Pad
+   ============================================================================ */
 .bottom-deck {
   position: fixed;
   left: 0;
@@ -394,19 +1071,33 @@ input:focus-visible {
   flex-wrap: wrap;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 0.65rem;
-  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
-  padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
-  padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
+  gap: 0.6rem;
+  padding-bottom: max(0.65rem, env(safe-area-inset-bottom, 0px));
+  padding-left: max(0.7rem, env(safe-area-inset-left, 0px));
+  padding-right: max(0.7rem, env(safe-area-inset-right, 0px));
   pointer-events: none;
+}
+
+.hud-shell[data-edition="1"] .bottom-deck,
+.hud-shell[data-edition="2"] .bottom-deck {
+  position: relative;
+  inline-size: 100%;
+  flex: 0 0 auto;
+  justify-content: center;
+  padding-top: 0.25rem;
+}
+
+.hud-shell[data-edition="1"] .camera-bar,
+.hud-shell[data-edition="2"] .camera-bar {
+  display: none;
 }
 
 .camera-bar {
   pointer-events: auto;
   display: flex;
   flex-wrap: wrap;
-  gap: 0.3rem;
-  padding: 0.32rem;
+  gap: 0.28rem;
+  padding: 0.3rem;
   border-radius: 16px;
   background: rgba(10, 15, 28, 0.78);
   border: 1px solid var(--glass-border);
@@ -414,11 +1105,11 @@ input:focus-visible {
 }
 
 .cam-pill {
-  padding: 0.35rem 0.62rem;
+  padding: 0.32rem 0.6rem;
   border-radius: 11px;
   border: none;
   background: transparent;
-  font-size: 0.76rem;
+  font-size: 0.75rem;
   font-weight: 650;
   color: var(--text-dim);
 }
@@ -435,15 +1126,19 @@ input:focus-visible {
   box-shadow: inset 0 0 0 1px rgba(255, 190, 59, 0.5);
 }
 
-/* Ergonomic Tactile Thumb D-Pad */
 .dpad-cluster {
   pointer-events: auto;
   display: grid;
-  grid-template-columns: repeat(3, 3.35rem);
-  grid-template-rows: repeat(3, 3.35rem);
-  gap: 0.22rem;
+  grid-template-columns: repeat(3, 3.05rem);
+  grid-template-rows: repeat(3, 3.05rem);
+  gap: 0.2rem;
   touch-action: none;
   margin-left: auto;
+}
+
+.hud-shell[data-edition="1"] .dpad-cluster,
+.hud-shell[data-edition="2"] .dpad-cluster {
+  margin-left: 0;
 }
 
 .dpad-cluster[hidden] {
@@ -454,12 +1149,43 @@ input:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 15px;
+  border-radius: 14px;
   background: rgba(16, 24, 42, 0.82);
   border: 1px solid rgba(130, 185, 255, 0.28);
   backdrop-filter: blur(10px);
-  font-size: 1.15rem;
+  font-size: 1.1rem;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+}
+
+/* Authentic Win95 Raised Gray Arrow Key Caps */
+.hud-shell[data-edition="1"] .dpad-btn {
+  border-radius: 0;
+  background: #c0c0c0;
+  color: #000000;
+  border-top: 2px solid #ffffff;
+  border-left: 2px solid #ffffff;
+  border-right: 2px solid #000000;
+  border-bottom: 2px solid #000000;
+  box-shadow: inset -1px -1px 0 #808080;
+  backdrop-filter: none;
+}
+
+.hud-shell[data-edition="1"] .dpad-btn[data-pressed="true"] {
+  background: #b0b0b0;
+  border-top: 2px solid #808080;
+  border-left: 2px solid #808080;
+  border-right: 2px solid #ffffff;
+  border-bottom: 2px solid #ffffff;
+  transform: translate(1px, 1px);
+}
+
+/* Authentic Amiga Steel/Copper Arcade D-Pad */
+.hud-shell[data-edition="2"] .dpad-btn {
+  border-radius: 6px;
+  background: linear-gradient(180deg, #2e3b59 0%, #1c2438 100%);
+  color: #ffd166;
+  border: 1px solid #6e88b5;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.55);
 }
 
 .dpad-btn[data-pressed="true"] {
@@ -467,6 +1193,12 @@ input:focus-visible {
   border-color: var(--accent-cyan);
   color: #ffffff;
   transform: scale(0.93);
+}
+
+.hud-shell[data-edition="2"] .dpad-btn[data-pressed="true"] {
+  background: linear-gradient(180deg, #d97b24 0%, #9c4b11 100%);
+  border-color: #ffd166;
+  color: #ffffff;
 }
 
 .dpad-up { grid-column: 2; grid-row: 1; }
@@ -478,26 +1210,21 @@ input:focus-visible {
   background: radial-gradient(circle, rgba(56, 226, 255, 0.18), rgba(14, 20, 34, 0.5));
   border: 1px solid rgba(120, 175, 255, 0.14);
 }
+.hud-shell[data-edition="1"] .dpad-center {
+  border-radius: 0;
+  background: #a8a8a8;
+  border: 1px inset #808080;
+}
 .dpad-right { grid-column: 3; grid-row: 2; }
 .dpad-down { grid-column: 2; grid-row: 3; }
 
-/* Container Query Adaptation for Tablet & Desktop */
-@container hud (inline-size > 42rem) {
-  .stat-label {
-    display: inline;
-  }
-
-  .dpad-cluster {
-    grid-template-columns: repeat(3, 3.6rem);
-    grid-template-rows: repeat(3, 3.6rem);
-  }
-}
-
-/* Native <dialog> Modals (Modern Web Guidance compliant) */
+/* ============================================================================
+   Native <dialog> Modals (Modern Web Guidance compliant)
+   ============================================================================ */
 dialog:modal {
   overscroll-behavior: contain;
-  inline-size: min(92dvw, 34rem);
-  max-block-size: min(86dvh, 42rem);
+  inline-size: min(92dvw, 35rem);
+  max-block-size: min(86dvh, 43rem);
   padding: 1.15rem;
   border-radius: 20px;
   border: 1px solid rgba(120, 175, 255, 0.32);
@@ -509,7 +1236,7 @@ dialog:modal {
 dialog[open] {
   display: flex;
   flex-direction: column;
-  gap: 0.9rem;
+  gap: 0.85rem;
 }
 
 dialog::backdrop {
@@ -527,14 +1254,14 @@ dialog::backdrop {
 }
 
 .dialog-header h1 {
-  font-size: clamp(1.08rem, 0.98rem + 0.5vw, 1.3rem);
+  font-size: clamp(1.06rem, 0.98rem + 0.5vw, 1.28rem);
 }
 
 .dialog-sub {
-  font-size: 0.86rem;
+  font-size: 0.84rem;
   color: var(--text-dim);
   line-height: 1.4;
-  margin-bottom: 0.65rem;
+  margin-bottom: 0.6rem;
 }
 
 .file-row,
@@ -542,12 +1269,18 @@ dialog::backdrop {
 .zoom-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem;
-  margin-bottom: 0.55rem;
+  gap: 0.45rem;
+  margin-bottom: 0.5rem;
 }
 
 .file-label {
   cursor: pointer;
+}
+
+.asset-status-line {
+  font-size: 0.78rem;
+  color: var(--accent-cyan);
+  margin-bottom: 0.55rem;
 }
 
 .password-row input {

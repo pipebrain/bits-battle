@@ -17,21 +17,158 @@ if (!("closedBy" in HTMLDialogElement.prototype)) {
   }
 }
 
-// Lightweight WebAudio Synthesizer for all 15 MSCC CHIPS.EXE SoundEffect IDs
+// Exact CHIPS.EXE (`data.asm`) mapping from SoundEffect ID (0..=14) to Win95 .WAV filename
+const WAV_NAME_TO_IDS = {
+  "blip2.wav": [0],
+  "door.wav": [1],
+  "bummer.wav": [2],
+  "ditty1.wav": [3],
+  "chimes.wav": [4, 7],
+  "oof3.wav": [5],
+  "strike.wav": [6],
+  "click3.wav": [8],
+  "pop2.wav": [9],
+  "water2.wav": [10],
+  "hit3.wav": [11],
+  "teleport.wav": [12],
+  "click1.wav": [13],
+  "bell.wav": [14],
+};
+
+// ============================================================================
+// IndexedDB Persistence for User-Supplied Win95 Files (100% Client-Side)
+// ============================================================================
+const IDB_NAME = "bits-battle-win95-db";
+const IDB_STORE = "assets";
+
+function openAssetDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(IDB_STORE)) {
+        req.result.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPut(key, val) {
+  try {
+    const db = await openAssetDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(val, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (_) {}
+}
+
+async function idbGetAll() {
+  try {
+    const db = await openAssetDb();
+    const entries = await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const store = tx.objectStore(IDB_STORE);
+      const out = new Map();
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cur = req.result;
+        if (cur) {
+          out.set(cur.key, cur.value);
+          cur.continue();
+        } else {
+          resolve(out);
+        }
+      };
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return entries;
+  } catch (_) {
+    return new Map();
+  }
+}
+
+async function idbClearAll() {
+  try {
+    const db = await openAssetDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (_) {}
+}
+
+// ============================================================================
+// Hybrid Win95 .WAV Sample Player + Clean-Room WebAudio Synthesizer
+// ============================================================================
 class MsccSynth {
   constructor() {
     this.ctx = null;
     this.enabled = true;
+    this.rawWavById = new Map(); // id -> Uint8Array
+    this.decodedById = new Map(); // id -> AudioBuffer
+    this.loadedWavNames = new Set();
   }
 
-  unlock() {
-    if (!this.enabled) return;
+  ensureContext() {
     if (!this.ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (AC) this.ctx = new AC();
     }
-    if (this.ctx && this.ctx.state === "suspended") {
-      this.ctx.resume().catch(() => {});
+    return this.ctx;
+  }
+
+  unlock() {
+    if (!this.enabled) return;
+    const ctx = this.ensureContext();
+    if (ctx && ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    this.decodePendingWavs();
+  }
+
+  registerWavBytes(fileName, bytes) {
+    const lower = fileName.toLowerCase();
+    const ids = WAV_NAME_TO_IDS[lower];
+    if (!ids) return false;
+    this.loadedWavNames.add(lower);
+    const copy = new Uint8Array(bytes);
+    for (const id of ids) {
+      this.rawWavById.set(id, copy);
+      this.decodedById.delete(id);
+    }
+    if (this.ctx) {
+      this.decodePendingWavs();
+    }
+    return true;
+  }
+
+  clearWavs() {
+    this.rawWavById.clear();
+    this.decodedById.clear();
+    this.loadedWavNames.clear();
+  }
+
+  decodePendingWavs() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    for (const [id, bytes] of this.rawWavById.entries()) {
+      if (this.decodedById.has(id)) continue;
+      const slice = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      ctx
+        .decodeAudioData(slice)
+        .then((audioBuf) => {
+          this.decodedById.set(id, audioBuf);
+        })
+        .catch(() => {});
     }
   }
 
@@ -73,6 +210,17 @@ class MsccSynth {
 
   play(id) {
     if (!this.enabled || !this.ctx) return;
+    const wavBuf = this.decodedById.get(id);
+    if (wavBuf) {
+      const src = this.ctx.createBufferSource();
+      src.buffer = wavBuf;
+      const gain = this.ctx.createGain();
+      gain.gain.value = 0.75;
+      src.connect(gain).connect(this.ctx.destination);
+      src.start();
+      return;
+    }
+
     switch (id) {
       case 0: // PickUpTool
         this.tone(520, 880, 0.09, "sine", 0.15);
@@ -92,6 +240,7 @@ class MsccSynth {
         );
         break;
       case 4: // Socket
+      case 7: // SoundOn
         this.tone(440, 880, 0.12, "triangle", 0.14);
         this.tone(660, 1320, 0.16, "sine", 0.14, 0.07);
         break;
@@ -127,14 +276,125 @@ class MsccSynth {
   }
 }
 
+// ============================================================================
+// Authentic 3-Digit 17x23 LED Counter Renderer (`#200` DIB + Clean-Room 7-Seg)
+// ============================================================================
+// 7-segment bitmask: [top, topL, topR, mid, botL, botR, bot]
+const SEG7_MASKS = {
+  0: 0b1110111,
+  1: 0b0010010,
+  2: 0b1011101,
+  3: 0b1011011,
+  4: 0b0111010,
+  5: 0b1101011,
+  6: 0b1101111,
+  7: 0b1010010,
+  8: 0b1111111,
+  9: 0b1111011,
+  10: 0b0000000, // Blank (unlit segments still faintly visible!)
+  11: 0b0001000, // '-' dash for untimed '---'
+};
+
+let authenticDigitsSheetCanvas = null; // 17x552 offscreen canvas extracted from CHIPS.EXE #200
+
+function installAuthenticDigitsRgba(rgbaBytes) {
+  if (!rgbaBytes || rgbaBytes.length !== 17 * 552 * 4) {
+    authenticDigitsSheetCanvas = null;
+    return;
+  }
+  const off = document.createElement("canvas");
+  off.width = 17;
+  off.height = 552;
+  const ctx = off.getContext("2d");
+  const img = new ImageData(new Uint8ClampedArray(rgbaBytes), 17, 552);
+  ctx.putImageData(img, 0, 0);
+  authenticDigitsSheetCanvas = off;
+}
+
+/**
+ * Compute exact 3 glyph codes `[d2, d1, d0]` matching `CHIPS.EXE/seg2.asm:COUNTERWNDPROC`:
+ * `0..9` = digits, `10` = leading blank, `11` = `-` (untimed `---`).
+ */
+function counterGlyphs(value, untimed = false) {
+  if (untimed) return [11, 11, 11];
+  const v = Math.max(0, Math.min(999, Math.floor(value)));
+  const d0 = v % 10;
+  const d1 = Math.floor(v / 10) % 10;
+  const d2 = Math.floor(v / 100);
+  const g2 = d2 === 0 ? 10 : d2;
+  const g1 = d2 === 0 && d1 === 0 ? 10 : d1;
+  return [g2, g1, d0];
+}
+
+/**
+ * Draw 3-digit `51x23` LED readout.
+ * `highlightGreen = true` corresponds to `CHIPS.EXE` `color = 0` (`colorOffset = 0`, bright green
+ * used for 0 chips remaining or <= 15s low time), while `false` uses standard yellow (`colorOffset = 12`).
+ */
+function paintLedCanvas(canvasEl, value, { untimed = false, highlightGreen = false, amiga = false } = {}) {
+  const ctx = canvasEl.getContext("2d");
+  if (!ctx) return;
+  const glyphs = counterGlyphs(value, untimed);
+
+  // Use authentic CHIPS.EXE #200 bitmap sheet when loaded in Win95 mode!
+  if (!amiga && authenticDigitsSheetCanvas) {
+    const colorOffset = highlightGreen ? 0 : 12;
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(0, 0, 51, 23);
+    for (let i = 0; i < 3; i++) {
+      const ptrIdx = glyphs[i] + colorOffset; // 0..23 from bottom of 200.bmp
+      const ySrc = (23 - ptrIdx) * 23;
+      ctx.drawImage(authenticDigitsSheetCanvas, 0, ySrc, 17, 23, i * 17, 0, 17, 23);
+    }
+    return;
+  }
+
+  // Clean-room crisp 17x23 7-segment LED pixel renderer
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(0, 0, 51, 23);
+
+  const [litCol, dimCol] = amiga
+    ? highlightGreen
+      ? ["#38f29c", "#0c3a26"]
+      : ["#ffbe3b", "#3d2708"]
+    : highlightGreen
+      ? ["#00ff00", "#005000"]
+      : ["#ffff00", "#545400"];
+
+  for (let i = 0; i < 3; i++) {
+    const ox = i * 17;
+    const mask = SEG7_MASKS[glyphs[i]] ?? 0;
+    const seg = (bit, x, y, w, h) => {
+      ctx.fillStyle = mask & bit ? litCol : dimCol;
+      ctx.fillRect(ox + x, y, w, h);
+    };
+    seg(0b1000000, 4, 2, 9, 2);   // top
+    seg(0b0100000, 2, 4, 2, 6);   // top-left
+    seg(0b0010000, 13, 4, 2, 6);  // top-right
+    seg(0b0001000, 4, 10, 9, 2);  // middle
+    seg(0b0000100, 2, 12, 2, 7);  // bottom-left
+    seg(0b0000010, 13, 12, 2, 7); // bottom-right
+    seg(0b0000001, 4, 19, 9, 2);  // bottom
+  }
+}
+
+// ============================================================================
+// Engine & UI State
+// ============================================================================
 const synth = new MsccSynth();
 const CAM_SHORT_NAMES = ["3D", "2D", "CHS", "1P"];
+const RULESET_NAMES = ["Win95 MS", "Amiga/Lynx"];
 
+const appStage = document.getElementById("appStage");
 const canvas = document.getElementById("gpuCanvas");
 const bootOverlay = document.getElementById("bootOverlay");
 const bootMessage = document.getElementById("bootMessage");
 const levelsDialog = document.getElementById("levelsDialog");
 const fxDialog = document.getElementById("fxDialog");
+
+const ledLevelCanvas = document.getElementById("ledLevelCanvas");
+const ledTimeCanvas = document.getElementById("ledTimeCanvas");
+const ledChipsCanvas = document.getElementById("ledChipsCanvas");
 
 let engine = null;
 let lastHudJson = "";
@@ -142,6 +402,8 @@ let lastStatus = 0;
 let cameraRelative = true;
 let dragOrbitMode = false;
 let levelListCache = [];
+let hasAuthenticDat = false;
+let hasAuthenticExe = false;
 
 // FPS counter
 let fpsFrames = 0;
@@ -172,6 +434,64 @@ function syncCanvasSize() {
   }
 }
 
+function updateAssetStatusUI() {
+  const parts = [];
+  if (hasAuthenticDat) parts.push("CHIPS.DAT");
+  if (hasAuthenticExe) parts.push(authenticDigitsSheetCanvas ? "CHIPS.EXE (OBJ32_4 + #200 LED)" : "OBJ32_4.BMP");
+  if (synth.loadedWavNames.size > 0) parts.push(`${synth.loadedWavNames.size} .WAVs`);
+
+  const line = document.getElementById("win95AssetStatusLine");
+  const pill = document.getElementById("quickImportBtn");
+  const badgeText = document.getElementById("assetBadgeText");
+
+  if (parts.length > 0) {
+    line.textContent = `Loaded Local Win95 Assets: ${parts.join(" + ")}`;
+    pill.dataset.authentic = "true";
+    badgeText.textContent = "Win95 ✓";
+  } else {
+    line.textContent = "Assets: Clean-Room Built-In (drop CHIPS.DAT / CHIPS.EXE / *.WAV anytime)";
+    pill.dataset.authentic = "false";
+    badgeText.textContent = "Win95 Files";
+  }
+}
+
+function setEditionUI(edition) {
+  if (!engine) return;
+  const ed = Number(edition) || 0;
+  engine.set_edition(ed);
+  appStage.dataset.edition = String(ed);
+  for (const btn of document.querySelectorAll(".edition-pill[data-edition-btn]")) {
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.editionBtn) === ed));
+  }
+
+  const titleEl = document.getElementById("classicWindowTitle");
+  const iconEl = document.getElementById("classicAppIcon");
+  if (ed === 1) {
+    iconEl.textContent = "🪟";
+    titleEl.textContent = hasAuthenticExe
+      ? "Chip's Challenge - Windows 95 (1:1)"
+      : "Bit's Battle - Win95 1:1 Edition";
+  } else if (ed === 2) {
+    iconEl.textContent = "⚡";
+    titleEl.textContent = "BIT'S BATTLE · AMIGA OCS SMOOTH";
+  }
+
+  // Wait one layout tick for CSS flex/aspect-ratio resize, then sync WebGPU swapchain
+  requestAnimationFrame(() => {
+    syncCanvasSize();
+    lastHudJson = "";
+  });
+}
+
+function setRulesetUI(ruleset) {
+  if (!engine) return;
+  const rs = Number(ruleset) ? 1 : 0;
+  engine.set_ruleset(rs);
+  appStage.dataset.ruleset = String(rs);
+  document.getElementById("rulesetLabel").textContent = RULESET_NAMES[rs];
+  lastHudJson = "";
+}
+
 function setCameraModeUI(mode) {
   if (!engine) return;
   engine.set_camera_mode(mode);
@@ -186,7 +506,8 @@ function refreshLevelsModal() {
   levelListCache = JSON.parse(engine.level_list_json());
   const hud = JSON.parse(engine.hud_state_json());
   document.getElementById("packMetaLabel").textContent =
-    `Active Pack: ${hud.pack} (${levelListCache.length} levels)`;
+    `Active Pack: ${hud.pack} (${levelListCache.length} levels) · Total Score: ${hud.totalScore}`;
+  updateAssetStatusUI();
 
   const container = document.getElementById("levelListContainer");
   container.replaceChildren();
@@ -225,6 +546,7 @@ function hideOutcome() {
 }
 
 function updateHud(state) {
+  // 1. Modern 3D Top HUD
   document.getElementById("hudLevelBadge").textContent = `L${state.levelNumber}`;
   document.getElementById("hudLevelTitle").textContent =
     state.title || `Level ${state.levelNumber}`;
@@ -240,48 +562,121 @@ function updateHud(state) {
     timeWrap.dataset.low = String(state.time <= 15 && state.time > 0);
   }
 
-  // Keys: [blue, red, green, yellow]
+  // Modern Keys & Boots
   const keyIds = [
-    ["invKeyBlue", "cntKeyBlue"],
-    ["invKeyRed", "cntKeyRed"],
-    ["invKeyGreen", "cntKeyGreen"],
-    ["invKeyYellow", "cntKeyYellow"],
+    ["invKeyBlue", "cntKeyBlue", "cSlotKeyBlue", "cCntBlue"],
+    ["invKeyRed", "cntKeyRed", "cSlotKeyRed", "cCntRed"],
+    ["invKeyGreen", "cntKeyGreen", "cSlotKeyGreen", "cCntGreen"],
+    ["invKeyYellow", "cntKeyYellow", "cSlotKeyYellow", "cCntYellow"],
   ];
-  keyIds.forEach(([slotId, cntId], idx) => {
+  keyIds.forEach(([slotId, cntId, cSlotId, cCntId], idx) => {
     const count = state.keys[idx] || 0;
-    document.getElementById(slotId).dataset.active = String(count > 0);
+    const activeStr = String(count > 0);
+    document.getElementById(slotId).dataset.active = activeStr;
     document.getElementById(cntId).textContent = idx === 2 && count > 0 ? "∞" : String(count);
+    document.getElementById(cSlotId).dataset.active = activeStr;
+    document.getElementById(cCntId).textContent =
+      count > 1 ? String(count) : idx === 2 && count > 0 ? "∞" : "";
   });
 
-  // Boots: [flipper, fire, skate, suction]
-  const bootIds = ["invBootFlipper", "invBootFire", "invBootSkate", "invBootSuction"];
-  bootIds.forEach((id, idx) => {
-    document.getElementById(id).dataset.active = String(Boolean(state.boots[idx]));
+  const bootIds = [
+    ["invBootFlipper", "cSlotBootFlipper"],
+    ["invBootFire", "cSlotBootFire"],
+    ["invBootSkate", "cSlotBootSkate"],
+    ["invBootSuction", "cSlotBootSuction"],
+  ];
+  bootIds.forEach(([id, cid], idx) => {
+    const activeStr = String(Boolean(state.boots[idx]));
+    document.getElementById(id).dataset.active = activeStr;
+    document.getElementById(cid).dataset.active = activeStr;
   });
 
-  // Hint toast
+  // 2. Classic Win95 / Amiga 3-Digit LED Counters & Placard
+  const isAmiga = state.edition === 2;
+  paintLedCanvas(ledLevelCanvas, state.levelNumber, {
+    untimed: false,
+    highlightGreen: false,
+    amiga: isAmiga,
+  });
+  paintLedCanvas(ledTimeCanvas, state.time, {
+    untimed: state.untimed,
+    highlightGreen: !state.untimed && state.time <= 15,
+    amiga: isAmiga,
+  });
+  paintLedCanvas(ledChipsCanvas, state.chips, {
+    untimed: false,
+    highlightGreen: state.chips === 0,
+    amiga: isAmiga,
+  });
+
+  document.getElementById("classicScoreVal").textContent = String(state.totalScore);
+
+  // Floating Win95 Level / Password Placard (shown in Win95 1:1 mode until first input)
+  const placard = document.getElementById("win95Placard");
+  if (state.edition === 1 && state.placardVisible && state.status === 0) {
+    document.getElementById("placardLevelText").textContent = `Level ${state.levelNumber}`;
+    document.getElementById("placardTitleText").textContent =
+      `"${(state.title || `LEVEL ${state.levelNumber}`).toUpperCase()}"`;
+    const pwEl = document.getElementById("placardPwText");
+    if (state.password) {
+      pwEl.textContent = `Password: ${state.password}`;
+      pwEl.hidden = false;
+    } else {
+      pwEl.hidden = true;
+    }
+    placard.hidden = false;
+  } else {
+    placard.hidden = true;
+  }
+
+  // Classic Sidebar Hint swap (exact CHIPS.EXE behavior: Hint replaces Inventory box while on '?')
+  const hasHint = Boolean(state.hintVisible && state.hint);
+  document.getElementById("classicInvGrid").hidden = hasHint;
+  const classicHintBox = document.getElementById("classicHintBox");
+  classicHintBox.hidden = !hasHint;
+  if (hasHint) {
+    document.getElementById("classicHintText").textContent = state.hint;
+  }
+
+  // 3D Hint toast
   const hintBanner = document.getElementById("hintBanner");
-  if (state.hintVisible && state.hint) {
+  if (state.edition === 0 && hasHint) {
     document.getElementById("hintText").textContent = state.hint;
     hintBanner.hidden = false;
   } else {
     hintBanner.hidden = true;
   }
 
-  // Death / Victory card
+  // Death / Victory card (with Win95 Score Breakdown & Melinda 10-try Skip Offer)
   if (state.status !== lastStatus) {
     lastStatus = state.status;
     const card = document.getElementById("outcomeCard");
+    const scoreLine = document.getElementById("outcomeScoreLine");
+    const skipBtn = document.getElementById("outcomeSkipBtn");
+
     if (state.status === 0) {
       card.hidden = true;
     } else {
       const won = state.status === 7;
       document.getElementById("outcomeHeading").textContent = won
         ? `Level ${state.levelNumber} Complete!`
-        : "Bit Was Stopped!";
+        : state.edition === 1 && hasAuthenticExe
+          ? "Chip's Challenge"
+          : "Bit Was Stopped!";
       document.getElementById("outcomeBody").textContent = won
-        ? `Cleared in ${state.steps} steps${state.untimed ? "" : " with " + state.time + "s left"}.`
+        ? `Cleared in ${state.steps} steps${state.untimed ? "" : " with " + state.time + "s remaining"}.`
         : state.statusMessage;
+
+      if (won) {
+        scoreLine.textContent =
+          `Level Bonus: +${state.levelBonus} · Time Bonus: +${state.timeBonus} · Total: ${state.totalScore}`;
+        scoreLine.hidden = false;
+        skipBtn.hidden = true;
+      } else {
+        scoreLine.hidden = true;
+        skipBtn.hidden = !state.melindaOffer;
+      }
+
       const primary = document.getElementById("outcomePrimaryBtn");
       primary.textContent = won ? "Next Level ▶" : "Try Again ↻";
       card.hidden = false;
@@ -289,14 +684,157 @@ function updateHud(state) {
   }
 
   document.getElementById("fxTelemetry").textContent =
-    `FPS: ${currentFps} · Particles: ${state.particles} · 3D Debris: ${state.debris} · Decals: ${state.decals}`;
+    `FPS: ${currentFps} · Edition: ${["3D", "Win95", "Amiga"][state.edition]} · Rules: ${RULESET_NAMES[state.ruleset]} · Particles: ${state.particles}`;
 }
 
 // ============================================================================
-// Ergonomic Mobile Touch D-Pad (Tap, Hold-Repeat, & Thumb-Slide across pads!)
+// Multi-File Win95 Importer (.DAT / .CCL / CHIPS.EXE / OBJ32_4.BMP / *.WAV)
+// ============================================================================
+async function applySingleAssetBytes(fileName, bytes, { persist = true } = {}) {
+  if (!engine) return false;
+  const lower = fileName.toLowerCase();
+
+  if (lower.endsWith(".dat") || lower.endsWith(".ccl")) {
+    engine.load_dat_bytes(fileName, bytes);
+    hasAuthenticDat = lower === "chips.dat" || hasAuthenticDat;
+    if (persist) await idbPut("levelset", { name: fileName, bytes });
+    return true;
+  }
+
+  if (lower.endsWith(".exe") || lower.endsWith(".bmp")) {
+    const metaJson = engine.load_win95_exe_or_bmp(bytes);
+    const meta = JSON.parse(metaJson);
+    hasAuthenticExe = true;
+    if (meta.hasDigits) {
+      const digitsRgba = engine.take_win95_digits_rgba();
+      installAuthenticDigitsRgba(digitsRgba);
+    }
+    if (persist) await idbPut("exe_or_bmp", { name: fileName, bytes });
+    return true;
+  }
+
+  if (lower.endsWith(".wav")) {
+    const ok = synth.registerWavBytes(lower, bytes);
+    if (ok && persist) {
+      await idbPut(`wav:${lower}`, bytes);
+    }
+    return ok;
+  }
+
+  return false;
+}
+
+async function importWin95FileList(fileList, { autoSwitchToWin95 = true } = {}) {
+  if (!fileList || fileList.length === 0 || !engine) return;
+  let importedExeOrDat = false;
+  const errors = [];
+
+  // Process .EXE / .BMP and .WAV first, then .DAT so level 1 starts cleanly with new visuals/sounds
+  const files = [...fileList].sort((a, b) => {
+    const aDat = /\.(dat|ccl)$/i.test(a.name) ? 1 : 0;
+    const bDat = /\.(dat|ccl)$/i.test(b.name) ? 1 : 0;
+    return aDat - bDat;
+  });
+
+  for (const file of files) {
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const ok = await applySingleAssetBytes(file.name, bytes, { persist: true });
+      if (ok && /\.(dat|ccl|exe|bmp)$/i.test(file.name)) {
+        importedExeOrDat = true;
+      }
+    } catch (err) {
+      errors.push(`${file.name}: ${err}`);
+    }
+  }
+
+  if (importedExeOrDat && autoSwitchToWin95 && hasAuthenticExe && engine.get_edition() === 0) {
+    setEditionUI(1);
+  }
+  hideOutcome();
+  updateAssetStatusUI();
+  if (levelsDialog.open) refreshLevelsModal();
+  lastHudJson = "";
+
+  if (errors.length > 0) {
+    console.warn("Win95 asset import warnings:", errors);
+  }
+}
+
+async function restoreCachedOrLocalWin95Assets() {
+  // 1. Restore any files previously imported into browser IndexedDB
+  const cached = await idbGetAll();
+  let restoredAny = false;
+
+  if (cached.has("exe_or_bmp")) {
+    const item = cached.get("exe_or_bmp");
+    try {
+      await applySingleAssetBytes(item.name, item.bytes, { persist: false });
+      restoredAny = true;
+    } catch (_) {}
+  }
+  for (const [k, v] of cached.entries()) {
+    if (typeof k === "string" && k.startsWith("wav:")) {
+      await applySingleAssetBytes(k.slice(4), v, { persist: false });
+      restoredAny = true;
+    }
+  }
+  if (cached.has("levelset")) {
+    const item = cached.get("levelset");
+    try {
+      await applySingleAssetBytes(item.name, item.bytes, { persist: false });
+      restoredAny = true;
+    } catch (_) {}
+  }
+
+  // 2. On local dev server (127.0.0.1 / localhost), quietly inspect ./local-win95/ directory listing (200 OK, zero 404s!)
+  const isLocalDev =
+    location.hostname === "127.0.0.1" || location.hostname === "localhost";
+  if (!restoredAny && isLocalDev) {
+    try {
+      const dirResp = await fetch("./local-win95/");
+      if (dirResp.ok) {
+        const html = await dirResp.text();
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        const hrefs = [...doc.querySelectorAll("a[href]")]
+          .map((a) => decodeURIComponent(a.getAttribute("href") || ""))
+          .filter((h) => /\.(dat|ccl|exe|bmp|wav)$/i.test(h) && !h.includes("/"));
+
+        hrefs.sort((a, b) => (/\.(dat|ccl)$/i.test(a) ? 1 : 0) - (/\.(dat|ccl)$/i.test(b) ? 1 : 0));
+        for (const fname of hrefs) {
+          const fResp = await fetch(`./local-win95/${encodeURIComponent(fname)}`);
+          if (fResp.ok) {
+            const bytes = new Uint8Array(await fResp.arrayBuffer());
+            await applySingleAssetBytes(fname, bytes, { persist: false });
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  updateAssetStatusUI();
+}
+
+// ============================================================================
+// Ergonomic Mobile Touch D-Pad + Continuous Held-Direction Polling
 // ============================================================================
 let activeDpadDir = null;
-let dpadRepeatTimer = null;
+const heldKeyOrder = []; // stack of currently held directional codes (0..3)
+
+function syncEngineHeldDir() {
+  if (!engine) return;
+  if (lastStatus !== 0) {
+    engine.set_held_dir(-1, cameraRelative);
+    return;
+  }
+  if (activeDpadDir !== null) {
+    engine.set_held_dir(activeDpadDir, cameraRelative);
+  } else if (heldKeyOrder.length > 0) {
+    engine.set_held_dir(heldKeyOrder[heldKeyOrder.length - 1].dir, cameraRelative);
+  } else {
+    engine.set_held_dir(-1, cameraRelative);
+  }
+}
 
 function sendDir(dirCode) {
   if (!engine) return;
@@ -321,22 +859,16 @@ function setDpadVisual(dirCode) {
 
 function startDpadHold(dirCode) {
   if (activeDpadDir === dirCode) return;
-  stopDpadHold();
   activeDpadDir = dirCode;
   setDpadVisual(dirCode);
   sendDir(dirCode);
-  dpadRepeatTimer = window.setInterval(() => {
-    if (activeDpadDir !== null) sendDir(activeDpadDir);
-  }, 115);
+  syncEngineHeldDir();
 }
 
 function stopDpadHold() {
   activeDpadDir = null;
   setDpadVisual(null);
-  if (dpadRepeatTimer !== null) {
-    clearInterval(dpadRepeatTimer);
-    dpadRepeatTimer = null;
-  }
+  syncEngineHeldDir();
 }
 
 function wireDpad() {
@@ -377,7 +909,7 @@ function wireDpad() {
 }
 
 // ============================================================================
-// 3D Canvas Multi-Touch Gestures: Tap-to-Walk, Directional Swipe, Pinch & Orbit
+// Canvas Gestures: Tap-to-Walk (3D, Win95 & Amiga!), Swipe, Pinch & 3D Orbit
 // ============================================================================
 function wireCanvasGestures() {
   const pointers = new Map();
@@ -385,6 +917,11 @@ function wireCanvasGestures() {
   let lastPinchDist = null;
   let lastMid = null;
   let movedFar = false;
+
+  document.getElementById("win95Placard").addEventListener("click", () => {
+    engine?.dismiss_placard();
+    lastHudJson = "";
+  });
 
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
@@ -414,8 +951,9 @@ function wireCanvasGestures() {
   canvas.addEventListener("pointermove", (e) => {
     if (!pointers.has(e.pointerId) || !engine) return;
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const isModern3D = engine.get_edition() === 0;
 
-    if (pointers.size === 2) {
+    if (pointers.size === 2 && isModern3D) {
       const pts = [...pointers.values()];
       const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
       const mid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
@@ -438,11 +976,9 @@ function wireCanvasGestures() {
 
       if (Math.hypot(totalDx, totalDy) > 10) movedFar = true;
 
-      // Right mouse drag, Shift-drag, or Orbit Toggle -> Orbit 3D camera
-      if (gestureStart.button === 2 || e.shiftKey || dragOrbitMode) {
+      if (isModern3D && (gestureStart.button === 2 || e.shiftKey || dragOrbitMode)) {
         engine.orbit_camera(-dx * 0.0075, dy * 0.0055);
       } else if (!gestureStart.swiped && Math.hypot(totalDx, totalDy) > 30) {
-        // Crisp 1-finger directional swipe move!
         gestureStart.swiped = true;
         if (Math.abs(totalDx) > Math.abs(totalDy)) {
           sendDir(totalDx > 0 ? 3 : 1);
@@ -463,7 +999,6 @@ function wireCanvasGestures() {
       lastMid = null;
     }
     if (pointers.size === 0 && gestureStart && !movedFar && gestureStart.button === 0 && engine) {
-      // Unproject 3D canvas tap onto board tile for authentic MSCC tap-to-walk!
       const rect = canvas.getBoundingClientRect();
       const ndcX = ((e.clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1;
       const ndcY = 1 - ((e.clientY - rect.top) / Math.max(rect.height, 1)) * 2;
@@ -478,7 +1013,7 @@ function wireCanvasGestures() {
   canvas.addEventListener(
     "wheel",
     (e) => {
-      if (!engine) return;
+      if (!engine || engine.get_edition() !== 0) return;
       e.preventDefault();
       engine.zoom_camera(e.deltaY > 0 ? 1.08 : 0.925);
     },
@@ -487,11 +1022,9 @@ function wireCanvasGestures() {
 }
 
 // ============================================================================
-// Keyboard & UI Wiring + Drag-and-Drop .DAT / .CCL Support
+// Keyboard, Edition/Ruleset Switchers, Classic Menu & Drag-and-Drop
 // ============================================================================
 function wireKeyboardAndUI() {
-  const heldKeys = new Set();
-
   window.addEventListener("keydown", (e) => {
     if (levelsDialog.open || fxDialog.open) return;
     if (e.target && ["INPUT", "TEXTAREA"].includes(e.target.tagName)) return;
@@ -505,8 +1038,12 @@ function wireKeyboardAndUI() {
 
     if (dir !== null) {
       e.preventDefault();
-      heldKeys.add(key);
-      sendDir(dir);
+      const code = e.code || key;
+      if (!heldKeyOrder.some((k) => k.code === code)) {
+        heldKeyOrder.push({ code, dir });
+        sendDir(dir);
+        syncEngineHeldDir();
+      }
       return;
     }
 
@@ -514,11 +1051,15 @@ function wireKeyboardAndUI() {
       engine?.restart_level();
       hideOutcome();
     } else if (key === "c" || key === "C") {
-      if (engine) setCameraModeUI((engine.get_camera_mode() + 1) % 4);
-    } else if (["1", "2", "3", "4"].includes(key)) {
+      if (engine && engine.get_edition() === 0) {
+        setCameraModeUI((engine.get_camera_mode() + 1) % 4);
+      }
+    } else if (key === "e" || key === "E") {
+      if (engine) setEditionUI((engine.get_edition() + 1) % 3);
+    } else if (["1", "2", "3", "4"].includes(key) && engine?.get_edition() === 0) {
       setCameraModeUI(Number(key) - 1);
     } else if (key === "m" || key === "M") {
-      document.getElementById("soundBtn").click();
+      toggleSound();
     } else if ((key === "Enter" || key === " ") && lastStatus !== 0) {
       e.preventDefault();
       document.getElementById("outcomePrimaryBtn").click();
@@ -526,13 +1067,80 @@ function wireKeyboardAndUI() {
   });
 
   window.addEventListener("keyup", (e) => {
-    heldKeys.delete(e.key);
+    const code = e.code || e.key;
+    const idx = heldKeyOrder.findIndex((k) => k.code === code || k.code === e.key);
+    if (idx !== -1) {
+      heldKeyOrder.splice(idx, 1);
+      syncEngineHeldDir();
+    }
+  });
+
+  window.addEventListener("blur", () => {
+    heldKeyOrder.length = 0;
+    stopDpadHold();
+  });
+
+  // Edition & Ruleset Switcher pills
+  for (const btn of document.querySelectorAll(".edition-pill[data-edition-btn]")) {
+    btn.addEventListener("click", () => setEditionUI(Number(btn.dataset.editionBtn)));
+  }
+
+  document.getElementById("rulesetToggleBtn").addEventListener("click", () => {
+    if (!engine) return;
+    setRulesetUI(engine.get_ruleset() === 0 ? 1 : 0);
+  });
+
+  const openLevels = () => {
+    engine?.set_paused(true);
+    heldKeyOrder.length = 0;
+    syncEngineHeldDir();
+    refreshLevelsModal();
+    levelsDialog.showModal();
+  };
+
+  const openFx = () => {
+    engine?.set_paused(true);
+    heldKeyOrder.length = 0;
+    syncEngineHeldDir();
+    fxDialog.showModal();
+  };
+
+  const toggleSound = () => {
+    synth.enabled = !synth.enabled;
+    if (synth.enabled) synth.unlock();
+    const icon = synth.enabled ? "🔊" : "🔇";
+    document.getElementById("soundBtn").setAttribute("aria-pressed", String(synth.enabled));
+    document.getElementById("soundIcon").textContent = icon;
+    document.getElementById("classicSoundBtn").textContent = icon;
+  };
+
+  document.getElementById("quickImportBtn").addEventListener("click", openLevels);
+  document.getElementById("openLevelsBtn").addEventListener("click", openLevels);
+  document.getElementById("classicLevelsMenuBtn").addEventListener("click", openLevels);
+  document.getElementById("classicImportMenuBtn").addEventListener("click", () => {
+    document.getElementById("datFileInput").click();
   });
 
   document.getElementById("restartBtn").addEventListener("click", () => {
     engine?.restart_level();
     hideOutcome();
   });
+  document.getElementById("classicRestartMenuBtn").addEventListener("click", () => {
+    engine?.restart_level();
+    hideOutcome();
+  });
+  document.getElementById("classicPrevMenuBtn").addEventListener("click", () => {
+    if (engine?.prev_level()) hideOutcome();
+  });
+  document.getElementById("classicNextMenuBtn").addEventListener("click", () => {
+    if (engine?.next_level()) hideOutcome();
+  });
+
+  document.getElementById("soundBtn").addEventListener("click", toggleSound);
+  document.getElementById("classicSoundBtn").addEventListener("click", toggleSound);
+
+  document.getElementById("openFxBtn").addEventListener("click", openFx);
+  document.getElementById("classicSettingsBtn").addEventListener("click", openFx);
 
   document.getElementById("camCycleBtn").addEventListener("click", () => {
     if (!engine) return;
@@ -549,15 +1157,7 @@ function wireKeyboardAndUI() {
     orbitBtn.setAttribute("aria-pressed", String(dragOrbitMode));
   });
 
-  const soundBtn = document.getElementById("soundBtn");
-  soundBtn.addEventListener("click", () => {
-    synth.enabled = !synth.enabled;
-    if (synth.enabled) synth.unlock();
-    soundBtn.setAttribute("aria-pressed", String(synth.enabled));
-    document.getElementById("soundIcon").textContent = synth.enabled ? "🔊" : "🔇";
-  });
-
-  // Outcome buttons
+  // Outcome buttons (including Melinda Skip!)
   document.getElementById("outcomePrimaryBtn").addEventListener("click", () => {
     if (!engine) return;
     if (lastStatus === 7) {
@@ -571,23 +1171,17 @@ function wireKeyboardAndUI() {
     engine?.restart_level();
     hideOutcome();
   });
-
-  // Levels & CHIPS.DAT Modal
-  document.getElementById("openLevelsBtn").addEventListener("click", () => {
-    engine?.set_paused(true);
-    refreshLevelsModal();
-    levelsDialog.showModal();
+  document.getElementById("outcomeSkipBtn").addEventListener("click", () => {
+    if (!engine) return;
+    if (!engine.next_level()) engine.load_level(0);
+    hideOutcome();
   });
+
   levelsDialog.addEventListener("close", () => {
     levelsDialog.returnValue = "";
     engine?.set_paused(false);
   });
 
-  // FX Modal
-  document.getElementById("openFxBtn").addEventListener("click", () => {
-    engine?.set_paused(true);
-    fxDialog.showModal();
-  });
   fxDialog.addEventListener("close", () => {
     fxDialog.returnValue = "";
     engine?.set_paused(false);
@@ -610,33 +1204,38 @@ function wireKeyboardAndUI() {
   });
   document.getElementById("chkShowDpad").addEventListener("change", (e) => {
     document.getElementById("dpadCluster").hidden = !e.target.checked;
+    requestAnimationFrame(() => syncCanvasSize());
   });
 
   document.getElementById("zoomInBtn").addEventListener("click", () => engine?.zoom_camera(0.85));
   document.getElementById("zoomOutBtn").addEventListener("click", () => engine?.zoom_camera(1.18));
   document.getElementById("resetCamBtn").addEventListener("click", () => engine?.reset_camera_view());
 
-  // Load external CHIPS.DAT / .CCL file
-  const loadDatFile = async (file) => {
-    if (!file || !engine) return;
-    try {
-      const buf = new Uint8Array(await file.arrayBuffer());
-      engine.load_dat_bytes(file.name, buf);
-      hideOutcome();
-      refreshLevelsModal();
-    } catch (err) {
-      alert(`Could not parse ${file.name}: ${err}`);
-    }
-  };
-
+  // Multi-file Win95 Importer (<input type="file" multiple>)
   document.getElementById("datFileInput").addEventListener("change", (e) => {
-    const file = e.target.files && e.target.files[0];
-    if (file) loadDatFile(file);
+    if (e.target.files && e.target.files.length > 0) {
+      importWin95FileList(e.target.files);
+    }
     e.target.value = "";
   });
 
-  document.getElementById("restoreShowcaseBtn").addEventListener("click", () => {
+  document.getElementById("restoreShowcaseBtn").addEventListener("click", async () => {
     engine?.load_builtin_showcase();
+    hasAuthenticDat = false;
+    await idbPut("levelset", null);
+    hideOutcome();
+    refreshLevelsModal();
+  });
+
+  document.getElementById("clearWin95AssetsBtn").addEventListener("click", async () => {
+    await idbClearAll();
+    engine?.restore_cleanroom_win95_atlas();
+    engine?.load_builtin_showcase();
+    authenticDigitsSheetCanvas = null;
+    synth.clearWavs();
+    hasAuthenticDat = false;
+    hasAuthenticExe = false;
+    setEditionUI(engine?.get_edition() ?? 0);
     hideOutcome();
     refreshLevelsModal();
   });
@@ -675,12 +1274,47 @@ function wireKeyboardAndUI() {
     if (e.key === "Enter") goPasswordOrNumber();
   });
 
-  // Drag-and-drop .DAT / .CCL anywhere on window
+  // Multi-file & Folder Drag-and-Drop anywhere on window
   window.addEventListener("dragover", (e) => e.preventDefault());
-  window.addEventListener("drop", (e) => {
+  window.addEventListener("drop", async (e) => {
     e.preventDefault();
-    const file = e.dataTransfer?.files?.[0];
-    if (file) loadDatFile(file);
+    const items = e.dataTransfer?.items;
+    if (items && items.length > 0 && items[0].webkitGetAsEntry) {
+      const collected = [];
+      const walkEntry = (entry) =>
+        new Promise((resolve) => {
+          if (!entry) return resolve();
+          if (entry.isFile) {
+            entry.file((f) => {
+              collected.push(f);
+              resolve();
+            }, () => resolve());
+          } else if (entry.isDirectory) {
+            const reader = entry.createReader();
+            const readBatch = () => {
+              reader.readEntries(async (entries) => {
+                if (!entries.length) return resolve();
+                for (const sub of entries) await walkEntry(sub);
+                readBatch();
+              }, () => resolve());
+            };
+            readBatch();
+          } else {
+            resolve();
+          }
+        });
+      const entries = [...items].map((it) => it.webkitGetAsEntry()).filter(Boolean);
+      for (const ent of entries) await walkEntry(ent);
+      if (collected.length > 0) {
+        await importWin95FileList(collected);
+        return;
+      }
+    }
+
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 0) {
+      await importWin95FileList(files);
+    }
   });
 }
 
@@ -694,7 +1328,12 @@ async function boot() {
   try {
     await init("./pkg/bits_battle_bg.wasm");
     syncCanvasSize();
-    engine = await BitsBattleEngine.create(canvas, lastPixelW || canvas.width, lastPixelH || canvas.height);
+    engine = await BitsBattleEngine.create(
+      canvas,
+      lastPixelW || canvas.width,
+      lastPixelH || canvas.height
+    );
+    await restoreCachedOrLocalWin95Assets();
     bootOverlay.hidden = true;
 
     wireDpad();
@@ -704,15 +1343,21 @@ async function boot() {
     const ro = new ResizeObserver(() => syncCanvasSize());
     ro.observe(canvas);
 
-    // Expose read-only diagnostics hook for verification
+    // Expose read-only & QA diagnostics hook for verification
     window.__bitsBattle = {
       getState: () => JSON.parse(engine.hud_state_json()),
+      setEdition: (ed) => setEditionUI(ed),
+      setRuleset: (rs) => setRulesetUI(rs),
       setCamera: (m) => setCameraModeUI(m),
       loadLevel: (i) => {
         engine.load_level(i);
         hideOutcome();
       },
       stepDir: (d) => sendDir(d),
+      holdDir: (d) => {
+        if (d === null || d < 0) stopDpadHold();
+        else startDpadHold(d);
+      },
     };
 
     let lastTime = performance.now();

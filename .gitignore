@@ -1,4 +1,15 @@
 /target
 /pkg
 /web/pkg
+/web/local-win95
+*.DAT
+*.dat
+*.EXE
+*.exe
+*.WAV
+*.wav
+*.BMP
+*.bmp
+*.MID
+*.mid
 .DS_Store
