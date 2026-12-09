@@ -17,9 +17,9 @@
   - Recessed 3D water and magma basins driven by a live **96×96 2D shallow-water ripple solver** (`FluidField`) with Fresnel reflections, shoreline foam, and caustics.
   - Tumbling **3D rigid-body debris shards** on bomb blasts, dirt digging, door unlocks, and heavy water splashes.
   - Persistent **projected surface decals** (bomb scorch craters, water splash rings, toxic blob slime trails, and frost skids).
-- **Volumetric Flames, Fire-Lit Smoke, Sparks & Fog**:
-  - Up to **6,144 GPU-instanced particles** including blackbody turbulent flames, fire-illuminated billowing smoke plumes, ballistic sparks, specular water droplets, quantum portal motes, and dust clouds.
-  - Dynamic 24-light point-light clustering, exponential depth fog, creeping FBM dungeon ground mist, and ACES filmic sRGB tonemapping in WGSL.
+- **Volumetric Flames, Fire-Lit Smoke, Sparks & Fog (`v0.1.2` "Clone & Copy" Plume Engine)**:
+  - **`O(1)` Canonical Prototype Plume Physics**: Steps a fixed 92-particle local prototype bank (`8` fire cells, `2` portal vortexes, `2` bomb fuses) and clone-stamps them onto visible tiles using 8-way dihedral rotations/reflections + distance LOD—keeping 300+ fire-tile levels locked at 60+ FPS while reserving dedicated event capacity for explosions, splashes, and footsteps.
+  - **6-Plane Frustum & Neighbor Face Culling + `3×3` Fire Light Clustering**: Gribb-Hartmann view-frustum culling, seamless contiguous magma/water basins with culled internal faces, `3×3`-sector merged fire area lights, vertex-lit smoke shaders, and early cone/circle fragment discards in WGSL.
 - **4 Switchable Camera Modes**:
   - **Diorama** (3/4 HD-2D perspective tilt) · **2D HD** (top-down orthographic) · **Chase 3D** (third-person follow) · **1st-Person** (corridor eye-cam with visor lantern).
 - **Mobile-First MD3 Top App Bar, Bluetooth Controllers & Freeware MIDI Audio (`v0.1.1`)**:

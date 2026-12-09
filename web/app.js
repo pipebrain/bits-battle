@@ -466,10 +466,14 @@ let hasAuthenticDat = false;
 let hasAuthenticExe = false;
 let currentReplaySpeedIdx = 0;
 
-// FPS counter
+// FPS & CPU frame-time telemetry
 let fpsFrames = 0;
 let fpsAccum = 0;
 let currentFps = 60;
+let avgCpuMs = 0.4;
+let hudPollAccum = 1.0;
+let lastLedSignature = "";
+let lastCoreHudSignature = "";
 
 function announceStatus(msg) {
   if (toolbarStatus) {
@@ -483,7 +487,9 @@ function unlockAllAudio() {
 }
 
 function computeCanvasPixels() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const is3d = !engine || engine.get_edition() === 0;
+  const maxDpr = is3d ? 1.75 : 2.0;
+  const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
   const w = Math.max(64, Math.floor(canvas.clientWidth * dpr));
   const h = Math.max(64, Math.floor(canvas.clientHeight * dpr));
   return { w, h };
@@ -705,114 +711,125 @@ function hideOutcome() {
 }
 
 function updateHud(state) {
-  document.getElementById("hudLevelBadge").textContent = `L${state.levelNumber}`;
-  document.getElementById("hudLevelTitle").textContent =
-    state.title || `Level ${state.levelNumber}`;
-  document.getElementById("hudChipsLeft").textContent = String(state.chips);
+  // 1. Only mutate DOM HUD & Canvas2D LEDs when gameplay counters/inventory actually changed (never on particle count jitter!)
+  const coreSig = `${state.edition}|${state.ruleset}|${state.levelIndex}|${state.levelNumber}|${state.chips}|${state.time}|${state.untimed}|${state.totalScore}|${state.placardVisible}|${state.hintVisible}|${state.status}|${state.replayActive}|${state.twsTick}|${state.keys.join(",")}|${state.boots.join(",")}`;
+  if (coreSig !== lastCoreHudSignature) {
+    lastCoreHudSignature = coreSig;
 
-  const timeEl = document.getElementById("hudTimeLeft");
-  const timeWrap = timeEl.closest(".time-stat");
-  if (state.untimed) {
-    timeEl.textContent = "∞";
-    timeWrap.dataset.low = "false";
-  } else {
-    timeEl.textContent = String(state.time).padStart(3, "0");
-    timeWrap.dataset.low = String(state.time <= 15 && state.time > 0);
-  }
+    document.getElementById("hudLevelBadge").textContent = `L${state.levelNumber}`;
+    document.getElementById("hudLevelTitle").textContent =
+      state.title || `Level ${state.levelNumber}`;
+    document.getElementById("hudChipsLeft").textContent = String(state.chips);
 
-  const keyIds = [
-    ["invKeyBlue", "cntKeyBlue", "cSlotKeyBlue", "cCntBlue"],
-    ["invKeyRed", "cntKeyRed", "cSlotKeyRed", "cCntRed"],
-    ["invKeyGreen", "cntKeyGreen", "cSlotKeyGreen", "cCntGreen"],
-    ["invKeyYellow", "cntKeyYellow", "cSlotKeyYellow", "cCntYellow"],
-  ];
-  keyIds.forEach(([slotId, cntId, cSlotId, cCntId], idx) => {
-    const count = state.keys[idx] || 0;
-    const activeStr = String(count > 0);
-    document.getElementById(slotId).dataset.active = activeStr;
-    document.getElementById(cntId).textContent = idx === 2 && count > 0 ? "∞" : String(count);
-    document.getElementById(cSlotId).dataset.active = activeStr;
-    document.getElementById(cCntId).textContent =
-      count > 1 ? String(count) : idx === 2 && count > 0 ? "∞" : "";
-  });
-
-  const bootIds = [
-    ["invBootFlipper", "cSlotBootFlipper"],
-    ["invBootFire", "cSlotBootFire"],
-    ["invBootSkate", "cSlotBootSkate"],
-    ["invBootSuction", "cSlotBootSuction"],
-  ];
-  bootIds.forEach(([id, cid], idx) => {
-    const activeStr = String(Boolean(state.boots[idx]));
-    document.getElementById(id).dataset.active = activeStr;
-    document.getElementById(cid).dataset.active = activeStr;
-  });
-
-  const isAmiga = state.edition === 2;
-  paintLedCanvas(ledLevelCanvas, state.levelNumber, {
-    untimed: false,
-    highlightGreen: false,
-    amiga: isAmiga,
-  });
-  paintLedCanvas(ledTimeCanvas, state.time, {
-    untimed: state.untimed,
-    highlightGreen: !state.untimed && state.time <= 15,
-    amiga: isAmiga,
-  });
-  paintLedCanvas(ledChipsCanvas, state.chips, {
-    untimed: false,
-    highlightGreen: state.chips === 0,
-    amiga: isAmiga,
-  });
-
-  document.getElementById("classicScoreVal").textContent = String(state.totalScore);
-
-  const placard = document.getElementById("win95Placard");
-  if (state.edition === 1 && state.placardVisible && state.status === 0) {
-    document.getElementById("placardLevelText").textContent = `Level ${state.levelNumber}`;
-    document.getElementById("placardTitleText").textContent =
-      `"${(state.title || `LEVEL ${state.levelNumber}`).toUpperCase()}"`;
-    const pwEl = document.getElementById("placardPwText");
-    if (state.password) {
-      pwEl.textContent = `Password: ${state.password}`;
-      pwEl.hidden = false;
+    const timeEl = document.getElementById("hudTimeLeft");
+    const timeWrap = timeEl.closest(".time-stat");
+    if (state.untimed) {
+      timeEl.textContent = "∞";
+      timeWrap.dataset.low = "false";
     } else {
-      pwEl.hidden = true;
+      timeEl.textContent = String(state.time).padStart(3, "0");
+      timeWrap.dataset.low = String(state.time <= 15 && state.time > 0);
     }
-    placard.hidden = false;
-  } else {
-    placard.hidden = true;
-  }
 
-  const hasHint = Boolean(state.hintVisible && state.hint);
-  document.getElementById("classicInvGrid").hidden = hasHint;
-  const classicHintBox = document.getElementById("classicHintBox");
-  classicHintBox.hidden = !hasHint;
-  if (hasHint) {
-    document.getElementById("classicHintText").textContent = state.hint;
-  }
+    const keyIds = [
+      ["invKeyBlue", "cntKeyBlue", "cSlotKeyBlue", "cCntBlue"],
+      ["invKeyRed", "cntKeyRed", "cSlotKeyRed", "cCntRed"],
+      ["invKeyGreen", "cntKeyGreen", "cSlotKeyGreen", "cCntGreen"],
+      ["invKeyYellow", "cntKeyYellow", "cSlotKeyYellow", "cCntYellow"],
+    ];
+    keyIds.forEach(([slotId, cntId, cSlotId, cCntId], idx) => {
+      const count = state.keys[idx] || 0;
+      const activeStr = String(count > 0);
+      document.getElementById(slotId).dataset.active = activeStr;
+      document.getElementById(cntId).textContent = idx === 2 && count > 0 ? "∞" : String(count);
+      document.getElementById(cSlotId).dataset.active = activeStr;
+      document.getElementById(cCntId).textContent =
+        count > 1 ? String(count) : idx === 2 && count > 0 ? "∞" : "";
+    });
 
-  const hintBanner = document.getElementById("hintBanner");
-  if (state.edition === 0 && hasHint) {
-    document.getElementById("hintText").textContent = state.hint;
-    hintBanner.hidden = false;
-  } else {
-    hintBanner.hidden = true;
-  }
+    const bootIds = [
+      ["invBootFlipper", "cSlotBootFlipper"],
+      ["invBootFire", "cSlotBootFire"],
+      ["invBootSkate", "cSlotBootSkate"],
+      ["invBootSuction", "cSlotBootSuction"],
+    ];
+    bootIds.forEach(([id, cid], idx) => {
+      const activeStr = String(Boolean(state.boots[idx]));
+      document.getElementById(id).dataset.active = activeStr;
+      document.getElementById(cid).dataset.active = activeStr;
+    });
 
-  appStage.dataset.ruleset = String(state.ruleset);
-  document.getElementById("rulesetLabel").textContent = RULESET_NAMES[state.ruleset] || "Win95 MS";
-  for (const btn of document.querySelectorAll("[data-ruleset-opt]")) {
-    btn.setAttribute("aria-pressed", String(Number(btn.dataset.rulesetOpt) === state.ruleset));
-  }
+    if (state.edition !== 0) {
+      const ledSig = `${state.edition}|${state.levelNumber}|${state.time}|${state.untimed}|${state.chips}|${Boolean(authenticDigitsSheetCanvas)}`;
+      if (ledSig !== lastLedSignature) {
+        lastLedSignature = ledSig;
+        const isAmiga = state.edition === 2;
+        paintLedCanvas(ledLevelCanvas, state.levelNumber, {
+          untimed: false,
+          highlightGreen: false,
+          amiga: isAmiga,
+        });
+        paintLedCanvas(ledTimeCanvas, state.time, {
+          untimed: state.untimed,
+          highlightGreen: !state.untimed && state.time <= 15,
+          amiga: isAmiga,
+        });
+        paintLedCanvas(ledChipsCanvas, state.chips, {
+          untimed: false,
+          highlightGreen: state.chips === 0,
+          amiga: isAmiga,
+        });
+      }
+      document.getElementById("classicScoreVal").textContent = String(state.totalScore);
+    }
 
-  const replayBar = document.getElementById("replayBar");
-  if (state.replayActive) {
-    document.getElementById("replayProgressText").textContent =
-      `REPLAY · ${(state.twsTick / 20).toFixed(1)}s / ${(state.replayTotalTicks / 20).toFixed(1)}s`;
-    replayBar.hidden = false;
-  } else {
-    replayBar.hidden = true;
+    const placard = document.getElementById("win95Placard");
+    if (state.edition === 1 && state.placardVisible && state.status === 0) {
+      document.getElementById("placardLevelText").textContent = `Level ${state.levelNumber}`;
+      document.getElementById("placardTitleText").textContent =
+        `"${(state.title || `LEVEL ${state.levelNumber}`).toUpperCase()}"`;
+      const pwEl = document.getElementById("placardPwText");
+      if (state.password) {
+        pwEl.textContent = `Password: ${state.password}`;
+        pwEl.hidden = false;
+      } else {
+        pwEl.hidden = true;
+      }
+      placard.hidden = false;
+    } else {
+      placard.hidden = true;
+    }
+
+    const hasHint = Boolean(state.hintVisible && state.hint);
+    document.getElementById("classicInvGrid").hidden = hasHint;
+    const classicHintBox = document.getElementById("classicHintBox");
+    classicHintBox.hidden = !hasHint;
+    if (hasHint) {
+      document.getElementById("classicHintText").textContent = state.hint;
+    }
+
+    const hintBanner = document.getElementById("hintBanner");
+    if (state.edition === 0 && hasHint) {
+      document.getElementById("hintText").textContent = state.hint;
+      hintBanner.hidden = false;
+    } else {
+      hintBanner.hidden = true;
+    }
+
+    appStage.dataset.ruleset = String(state.ruleset);
+    document.getElementById("rulesetLabel").textContent = RULESET_NAMES[state.ruleset] || "Win95 MS";
+    for (const btn of document.querySelectorAll("[data-ruleset-opt]")) {
+      btn.setAttribute("aria-pressed", String(Number(btn.dataset.rulesetOpt) === state.ruleset));
+    }
+
+    const replayBar = document.getElementById("replayBar");
+    if (state.replayActive) {
+      document.getElementById("replayProgressText").textContent =
+        `REPLAY · ${(state.twsTick / 20).toFixed(1)}s / ${(state.replayTotalTicks / 20).toFixed(1)}s`;
+      replayBar.hidden = false;
+    } else {
+      replayBar.hidden = true;
+    }
   }
 
   if (state.status !== lastStatus) {
@@ -853,8 +870,10 @@ function updateHud(state) {
     }
   }
 
-  document.getElementById("fxTelemetry").textContent =
-    `FPS: ${currentFps} · Edition: ${["3D", "Win95", "Amiga"][state.edition]} · Rules: ${RULESET_NAMES[state.ruleset]} · Particles: ${state.particles}`;
+  if (fxDialog.open) {
+    document.getElementById("fxTelemetry").textContent =
+      `FPS: ${currentFps} (${avgCpuMs.toFixed(2)} ms CPU) · Cloned Plumes: ${state.clonedPlumes ?? 0} · Particles: ${state.particles}`;
+  }
 }
 
 // ============================================================================
@@ -1079,6 +1098,7 @@ function syncEngineHeldDir() {
 function sendDir(dirCode) {
   if (!engine) return;
   unlockAllAudio();
+  lastHudJson = "";
   if (lastStatus !== 0) {
     if (lastStatus === 7) {
       if (!engine.next_level()) engine.load_level(0);
@@ -1517,6 +1537,7 @@ function openFxModal() {
   heldKeyOrder.length = 0;
   syncEngineHeldDir();
   fxDialog.showModal();
+  lastHudJson = "";
 }
 
 function wireKeyboardAndUI() {
@@ -1973,6 +1994,11 @@ async function boot() {
         midiPlayer.nextTrack();
         return midiPlayer.getCurrentTrack()?.name || "";
       },
+      getPerfStats: () => ({
+        fps: currentFps,
+        avgCpuMs: Number(avgCpuMs.toFixed(3)),
+        state: JSON.parse(engine.hud_state_json()),
+      }),
       setSyntheticGamepad: (pad) => {
         syntheticGamepadOverride = pad;
       },
@@ -1992,15 +2018,22 @@ async function boot() {
       }
 
       pollGamepad(dt);
+      const tCpu0 = performance.now();
       engine.tick_and_render(dt);
+      const cpuElapsed = performance.now() - tCpu0;
+      avgCpuMs = avgCpuMs * 0.88 + cpuElapsed * 0.12;
 
       const sfx = engine.drain_sfx();
       for (let i = 0; i < sfx.length; i++) synth.play(sfx[i]);
 
-      const hudJson = engine.hud_state_json();
-      if (hudJson !== lastHudJson || fpsFrames === 0) {
-        lastHudJson = hudJson;
-        updateHud(JSON.parse(hudJson));
+      hudPollAccum += dt;
+      if (lastHudJson === "" || sfx.length > 0 || hudPollAccum >= 0.066) {
+        hudPollAccum = 0;
+        const hudJson = engine.hud_state_json();
+        if (hudJson !== lastHudJson || fxDialog.open) {
+          lastHudJson = hudJson;
+          updateHud(JSON.parse(hudJson));
+        }
       }
 
       requestAnimationFrame(frame);

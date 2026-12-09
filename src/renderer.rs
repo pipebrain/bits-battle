@@ -8,7 +8,10 @@
 use crate::assets::{GeneratedAtlas, LAYER_BASIN_SIDE, LAYER_WALL_SIDE};
 use crate::dat_parser::BOARD_SIZE;
 use crate::mscc::MsccGame;
-use crate::physics_fx::{FLUID_SUB, MAX_PARTICLES, ParticleKind, PhysicsFxWorld};
+use crate::physics_fx::{
+    FIRE_PROTO_FLAMES, FIRE_PROTO_SPARKS, FIRE_PROTOTYPE_COUNT, FLUID_SUB, FUSE_PROTOTYPE_COUNT,
+    MAX_PARTICLES, PORTAL_PROTOTYPE_COUNT, Particle, ParticleKind, PhysicsFxWorld,
+};
 use crate::tiles::{
     Dir, MonsterKind, is_boot, is_chip, is_key, is_monster, is_swimming_chip, monster_kind, tile,
 };
@@ -190,13 +193,19 @@ pub struct WgpuRenderer {
     world_vbuf: wgpu::Buffer,
     particle_ibuf: wgpu::Buffer,
 
-    // Scratch CPU batching buffers (reused every frame without allocation)
+    // Scratch CPU batching & upload buffers (reused every frame with ZERO heap allocations)
     opaque_verts: Vec<WorldVertex>,
     water_verts: Vec<WorldVertex>,
     sprite_verts: Vec<WorldVertex>,
     decal_verts: Vec<WorldVertex>,
+    upload_verts: Vec<WorldVertex>,
     smoke_insts: Vec<ParticleGpuInstance>,
     glow_insts: Vec<ParticleGpuInstance>,
+    upload_parts: Vec<ParticleGpuInstance>,
+    light_candidates: Vec<(f32, [f32; 4], [f32; 4])>,
+
+    pub last_particle_instances: usize,
+    pub last_cloned_plumes: usize,
 
     pub settings: RenderSettings,
     smooth_focus: Vec3,
@@ -726,8 +735,13 @@ impl WgpuRenderer {
             water_verts: Vec::with_capacity(16_384),
             sprite_verts: Vec::with_capacity(8_192),
             decal_verts: Vec::with_capacity(8_192),
+            upload_verts: Vec::with_capacity(49_152),
             smoke_insts: Vec::with_capacity(2_048),
             glow_insts: Vec::with_capacity(4_096),
+            upload_parts: Vec::with_capacity(MAX_PARTICLES),
+            light_candidates: Vec::with_capacity(96),
+            last_particle_instances: 0,
+            last_cloned_plumes: 0,
             settings: RenderSettings::default(),
             smooth_focus: Vec3::new(16.5, 0.2, 16.5),
             smooth_cam_pos: Vec3::new(16.5, 9.0, 23.5),
@@ -925,8 +939,13 @@ impl WgpuRenderer {
             }
         };
 
-        let (lights_pos_rad, lights_col_int, light_count) =
-            gather_dynamic_lights(game, fx, chip_pos, self.settings.camera_mode);
+        let (lights_pos_rad, lights_col_int, light_count) = gather_dynamic_lights(
+            game,
+            fx,
+            chip_pos,
+            self.settings.camera_mode,
+            &mut self.light_candidates,
+        );
 
         let uniforms = SceneUniforms {
             view_proj: view_proj.to_cols_array_2d(),
@@ -946,10 +965,11 @@ impl WgpuRenderer {
         self.queue
             .write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        // 2. Build Dynamic Scene Geometry & Particle Instance Batches
-        self.build_scene_batches(game, fx, cam_eye);
+        // 2. Build Frustum-Culled Scene Geometry & Cloned Prototype Particle Batches
+        let frustum = ViewFrustum::from_view_proj(view_proj);
+        self.build_scene_batches(game, fx, cam_eye, &frustum);
 
-        // Concatenate world vertex streams into `world_vbuf`
+        // Concatenate world vertex streams into persistent `upload_verts` (zero per-frame heap alloc!)
         let o_start = 0usize;
         let o_len = self.opaque_verts.len();
         let w_start = o_start + o_len;
@@ -961,14 +981,17 @@ impl WgpuRenderer {
         let total_verts = (d_start + d_len).min(MAX_WORLD_VERTS);
 
         if total_verts > 0 {
-            let mut all_verts = Vec::with_capacity(total_verts);
-            all_verts.extend_from_slice(&self.opaque_verts);
-            all_verts.extend_from_slice(&self.water_verts);
-            all_verts.extend_from_slice(&self.sprite_verts);
-            all_verts.extend_from_slice(&self.decal_verts);
-            all_verts.truncate(MAX_WORLD_VERTS);
-            self.queue
-                .write_buffer(&self.world_vbuf, 0, bytemuck::cast_slice(&all_verts));
+            self.upload_verts.clear();
+            self.upload_verts.extend_from_slice(&self.opaque_verts);
+            self.upload_verts.extend_from_slice(&self.water_verts);
+            self.upload_verts.extend_from_slice(&self.sprite_verts);
+            self.upload_verts.extend_from_slice(&self.decal_verts);
+            self.upload_verts.truncate(MAX_WORLD_VERTS);
+            self.queue.write_buffer(
+                &self.world_vbuf,
+                0,
+                bytemuck::cast_slice(&self.upload_verts),
+            );
         }
 
         let sm_start = 0usize;
@@ -976,14 +999,18 @@ impl WgpuRenderer {
         let gl_start = sm_start + sm_len;
         let gl_len = self.glow_insts.len();
         let total_parts = (gl_start + gl_len).min(MAX_PARTICLES);
+        self.last_particle_instances = total_parts;
 
         if total_parts > 0 {
-            let mut all_parts = Vec::with_capacity(total_parts);
-            all_parts.extend_from_slice(&self.smoke_insts);
-            all_parts.extend_from_slice(&self.glow_insts);
-            all_parts.truncate(MAX_PARTICLES);
-            self.queue
-                .write_buffer(&self.particle_ibuf, 0, bytemuck::cast_slice(&all_parts));
+            self.upload_parts.clear();
+            self.upload_parts.extend_from_slice(&self.smoke_insts);
+            self.upload_parts.extend_from_slice(&self.glow_insts);
+            self.upload_parts.truncate(MAX_PARTICLES);
+            self.queue.write_buffer(
+                &self.particle_ibuf,
+                0,
+                bytemuck::cast_slice(&self.upload_parts),
+            );
         }
 
         // 3. Encode & Submit WebGPU RenderPass
@@ -1072,6 +1099,8 @@ impl WgpuRenderer {
     /// and `EditionMode::Amiga` (smooth continuous pixel scrolling, linear sub-tile actor gliding,
     /// multi-frame animated Amiga OCS/ECS tiles, and copper-bar level wipe).
     fn render_retro_2d(&mut self, game: &MsccGame, fx: &PhysicsFxWorld) {
+        self.last_particle_instances = 0;
+        self.last_cloned_plumes = 0;
         let surface_tex = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex) => tex,
             wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
@@ -1448,17 +1477,34 @@ impl WgpuRenderer {
         }
     }
 
-    fn build_scene_batches(&mut self, game: &MsccGame, fx: &PhysicsFxWorld, cam_eye: Vec3) {
+    fn build_scene_batches(
+        &mut self,
+        game: &MsccGame,
+        fx: &PhysicsFxWorld,
+        cam_eye: Vec3,
+        frustum: &ViewFrustum,
+    ) {
         self.opaque_verts.clear();
         self.water_verts.clear();
         self.sprite_verts.clear();
         self.decal_verts.clear();
         self.smoke_insts.clear();
         self.glow_insts.clear();
+        self.last_cloned_plumes = 0;
 
         let is_2d = self.settings.camera_mode == CameraMode::TopDown2D;
+        let particles_on = self.settings.particles_enabled;
 
-        // Cull far offscreen tiles only if zoomed tight, keeping generous radius for shadows & fog
+        // 0. Prioritize transient event particles (explosions, splashes, pickups, footsteps) first
+        if particles_on {
+            for p in &fx.particles {
+                if !frustum.intersects_sphere(p.pos, 0.95) {
+                    continue;
+                }
+                push_particle_instance(&mut self.smoke_insts, &mut self.glow_insts, *p, Vec3::ZERO, 0, 1.0, 0.0);
+            }
+        }
+
         let focus = self.smooth_focus;
         let cull_rad = match self.settings.camera_mode {
             CameraMode::TopDown2D => 24.0 * self.settings.zoom,
@@ -1471,38 +1517,48 @@ impl WgpuRenderer {
 
         for ty in min_ty..=max_ty {
             for tx in min_tx..=max_tx {
-                let idx = ty * BOARD_SIZE + tx;
-                let u = game.upper[idx];
-                let l = game.lower[idx];
                 let x0 = tx as f32;
                 let z0 = ty as f32;
 
-                // Determine underlying base floor/basin tile when an actor, block, or item stands on top
-                let top_is_overlay = is_monster(u)
-                    || is_chip(u)
-                    || is_key(u)
-                    || is_boot(u)
-                    || matches!(
-                        u,
-                        tile::IC_CHIP
-                            | tile::BOMB
-                            | tile::THIEF
-                            | tile::BLOCK
-                            | tile::BLOCK_N
-                            | tile::BLOCK_W
-                            | tile::BLOCK_S
-                            | tile::BLOCK_E
-                            | tile::CHIP_SPLASH
-                            | tile::CHIP_BURNED
-                            | tile::CHIP_BOMBED
-                            | tile::CHIP_EXIT
-                    );
+                // True 3D camera view-frustum culling (with generous bounds for 1.8m flames & bevels)
+                if !frustum.intersects_aabb(
+                    Vec3::new(x0 - 0.55, -0.45, z0 - 0.55),
+                    Vec3::new(x0 + 1.55, 1.95, z0 + 1.55),
+                ) {
+                    continue;
+                }
+
+                let idx = ty * BOARD_SIZE + tx;
+                let u = game.upper[idx];
+                let l = game.lower[idx];
+                let top_is_overlay = is_overlay_tile(u);
                 let base_tile = if top_is_overlay { l } else { u };
 
-                // 1. Render Base Tile / Recessed Liquid Basin / Extruded Architecture
+                // 1. Render Base Tile / Neighbor-Culled Recessed Liquid Basin / Neighbor-Culled Architecture
                 let dyn_h = fx.wall_heights[idx];
                 if is_recessed_water(base_tile) {
-                    push_recessed_basin(&mut self.opaque_verts, x0, z0, tile::WATER, 0, is_2d);
+                    let mut side_mask = 0u8;
+                    if ty == 0 || !is_recessed_water(resolved_base_tile(game, tx, ty - 1)) {
+                        side_mask |= SIDE_NORTH;
+                    }
+                    if ty + 1 >= BOARD_SIZE || !is_recessed_water(resolved_base_tile(game, tx, ty + 1)) {
+                        side_mask |= SIDE_SOUTH;
+                    }
+                    if tx == 0 || !is_recessed_water(resolved_base_tile(game, tx - 1, ty)) {
+                        side_mask |= SIDE_WEST;
+                    }
+                    if tx + 1 >= BOARD_SIZE || !is_recessed_water(resolved_base_tile(game, tx + 1, ty)) {
+                        side_mask |= SIDE_EAST;
+                    }
+                    push_recessed_basin_culled(
+                        &mut self.opaque_verts,
+                        x0,
+                        z0,
+                        tile::WATER,
+                        0,
+                        is_2d,
+                        side_mask,
+                    );
                     if self.settings.liquids_enabled && !is_2d {
                         push_animated_water_patch(&mut self.water_verts, tx, ty, &fx.fluid);
                     } else {
@@ -1517,14 +1573,76 @@ impl WgpuRenderer {
                         );
                     }
                 } else if base_tile == tile::FIRE {
-                    push_recessed_basin(&mut self.opaque_verts, x0, z0, tile::FIRE, 2, is_2d);
+                    let n_fire = ty > 0 && resolved_base_tile(game, tx, ty - 1) == tile::FIRE;
+                    let s_fire = ty + 1 < BOARD_SIZE && resolved_base_tile(game, tx, ty + 1) == tile::FIRE;
+                    let w_fire = tx > 0 && resolved_base_tile(game, tx - 1, ty) == tile::FIRE;
+                    let e_fire = tx + 1 < BOARD_SIZE && resolved_base_tile(game, tx + 1, ty) == tile::FIRE;
+                    let mut side_mask = 0u8;
+                    if !n_fire {
+                        side_mask |= SIDE_NORTH;
+                    }
+                    if !s_fire {
+                        side_mask |= SIDE_SOUTH;
+                    }
+                    if !w_fire {
+                        side_mask |= SIDE_WEST;
+                    }
+                    if !e_fire {
+                        side_mask |= SIDE_EAST;
+                    }
+                    push_recessed_basin_culled(
+                        &mut self.opaque_verts,
+                        x0,
+                        z0,
+                        tile::FIRE,
+                        2,
+                        is_2d,
+                        side_mask,
+                    );
+
+                    // Clone-stamp O(1) canonical prototype fire physics onto this visible fire tile!
+                    if particles_on && !is_2d {
+                        let interior_fire = n_fire && s_fire && w_fire && e_fire;
+                        let wx = x0 + 0.5;
+                        let wz = z0 + 0.5;
+                        let d2 = (wx - focus.x).powi(2) + (wz - focus.z).powi(2);
+                        if stamp_fire_prototype(
+                            &mut self.smoke_insts,
+                            &mut self.glow_insts,
+                            &fx.prototypes,
+                            tile_coord_hash(tx, ty),
+                            Vec3::new(wx, 0.0, wz),
+                            d2,
+                            interior_fire && ((tx ^ ty) & 3) != 0,
+                        ) {
+                            self.last_cloned_plumes += 1;
+                        }
+                    }
                 } else if dyn_h > 0.02 && !top_is_overlay {
                     let h = if is_2d { 0.14 * dyn_h } else { 0.96 * dyn_h };
                     let side_layer = match base_tile {
                         tile::WALL | tile::HIDDEN_WALL => LAYER_WALL_SIDE,
                         _ => base_tile,
                     };
-                    push_bevel_box(
+                    let side_mask = if dyn_h >= 0.98 && !is_2d {
+                        let mut m = 0u8;
+                        if ty == 0 || !is_settled_full_wall(game, fx, tx, ty - 1) {
+                            m |= SIDE_NORTH;
+                        }
+                        if ty + 1 >= BOARD_SIZE || !is_settled_full_wall(game, fx, tx, ty + 1) {
+                            m |= SIDE_SOUTH;
+                        }
+                        if tx == 0 || !is_settled_full_wall(game, fx, tx - 1, ty) {
+                            m |= SIDE_WEST;
+                        }
+                        if tx + 1 >= BOARD_SIZE || !is_settled_full_wall(game, fx, tx + 1, ty) {
+                            m |= SIDE_EAST;
+                        }
+                        m
+                    } else {
+                        SIDE_ALL
+                    };
+                    push_bevel_box_culled(
                         &mut self.opaque_verts,
                         x0,
                         0.0,
@@ -1535,6 +1653,7 @@ impl WgpuRenderer {
                         base_tile as u32,
                         side_layer as u32,
                         [1.0, 1.0, 1.0, 1.0],
+                        side_mask,
                     );
                 } else {
                     let floor_layer = match base_tile {
@@ -1595,6 +1714,28 @@ impl WgpuRenderer {
                     if !is_2d && is_panel_tile(base_tile) {
                         push_panel_shields(&mut self.decal_verts, x0, z0, base_tile);
                     }
+
+                    // Clone-stamp O(1) portal vortex motes onto visible Exits & Teleporters!
+                    if particles_on
+                        && !is_2d
+                        && (base_tile == tile::EXIT || base_tile == tile::TELEPORT)
+                    {
+                        let wx = x0 + 0.5;
+                        let wz = z0 + 0.5;
+                        let d2 = (wx - focus.x).powi(2) + (wz - focus.z).powi(2);
+                        if d2 < 160.0
+                            && stamp_portal_prototype(
+                                &mut self.smoke_insts,
+                                &mut self.glow_insts,
+                                &fx.prototypes,
+                                tile_coord_hash(tx, ty),
+                                Vec3::new(wx, 0.0, wz),
+                                d2,
+                            )
+                        {
+                            self.last_cloned_plumes += 1;
+                        }
+                    }
                 }
 
                 // If CloneMachine is in Lower under a template Block or Monster, render the pedestal!
@@ -1645,7 +1786,7 @@ impl WgpuRenderer {
                     );
                 }
 
-                // 3. Render Collectible Items, Bomb, Thief, or Death Poses
+                // 3. Render Collectible Items, Bomb (with cloned fuse sparks!), Thief, or Death Poses
                 if is_key(u)
                     || is_boot(u)
                     || matches!(u, tile::IC_CHIP | tile::BOMB | tile::THIEF)
@@ -1669,6 +1810,23 @@ impl WgpuRenderer {
                         cam_eye,
                         true,
                     );
+                    if particles_on && !is_2d && u == tile::BOMB {
+                        let wx = x0 + 0.5;
+                        let wz = z0 + 0.5;
+                        let d2 = (wx - focus.x).powi(2) + (wz - focus.z).powi(2);
+                        if d2 < 140.0
+                            && stamp_fuse_prototype(
+                                &mut self.smoke_insts,
+                                &mut self.glow_insts,
+                                &fx.prototypes,
+                                tile_coord_hash(tx, ty),
+                                Vec3::new(wx, bob, wz),
+                                d2,
+                            )
+                        {
+                            self.last_cloned_plumes += 1;
+                        }
+                    }
                 } else if matches!(
                     u,
                     tile::CHIP_SPLASH | tile::CHIP_BURNED | tile::CHIP_BOMBED | tile::CHIP_EXIT
@@ -1695,7 +1853,7 @@ impl WgpuRenderer {
             } else {
                 (m.x as f32 + 0.5, m.y as f32 + 0.5, 0.0)
             };
-            if (mx - focus.x).abs() > cull_rad + 1.0 || (mz - focus.z).abs() > cull_rad + 1.0 {
+            if !frustum.intersects_sphere(Vec3::new(mx, 0.55, mz), 1.15) {
                 continue;
             }
             let kind = monster_kind(m.tile);
@@ -1730,6 +1888,20 @@ impl WgpuRenderer {
                 cam_eye,
                 true,
             );
+            if particles_on && !is_2d && kind == Some(MonsterKind::Fireball) {
+                let d2 = (mx - focus.x).powi(2) + (mz - focus.z).powi(2);
+                if stamp_fire_prototype(
+                    &mut self.smoke_insts,
+                    &mut self.glow_insts,
+                    &fx.prototypes,
+                    m.id.wrapping_mul(0x9E37_79B9),
+                    Vec3::new(mx, base_y + 0.24, mz),
+                    d2,
+                    true,
+                ) {
+                    self.last_cloned_plumes += 1;
+                }
+            }
         }
 
         // 5. Render Chip Hero Sprite (hidden only in 1st-Person eye camera, and when replaced by Splash/Burned/Exit tile)
@@ -1756,6 +1928,9 @@ impl WgpuRenderer {
 
         // 6. Render 3D Tumbling Rigid-Body Debris Shards
         for d in &fx.debris {
+            if !frustum.intersects_sphere(d.pos, 0.35) {
+                continue;
+            }
             let fade = (1.0 - (d.age / d.life).powi(3)).clamp(0.0, 1.0);
             push_oriented_shard(
                 &mut self.opaque_verts,
@@ -1766,10 +1941,10 @@ impl WgpuRenderer {
             );
         }
 
-        // 7. Render Persistent Projected Surface Decals
+        // 7. Render Frustum-Culled Persistent Projected Surface Decals
         if self.settings.decals_enabled {
             for dec in &fx.decals {
-                if (dec.x - focus.x).abs() > cull_rad || (dec.z - focus.z).abs() > cull_rad {
+                if !frustum.intersects_sphere(Vec3::new(dec.x, 0.02, dec.z), dec.radius + 0.25) {
                     continue;
                 }
                 push_decal_quad(
@@ -1781,26 +1956,6 @@ impl WgpuRenderer {
                     dec.layer as u32,
                     dec.alpha,
                 );
-            }
-        }
-
-        // 8. Build GPU Particle Instances (sorted into Fire-Lit Smoke/Dust vs Premultiplied Flames/Sparks/Drops)
-        if self.settings.particles_enabled {
-            for p in &fx.particles {
-                let ratio = (p.age / p.life).clamp(0.0, 1.0);
-                let size = p.size_start + (p.size_end - p.size_start) * ratio;
-                let inst = ParticleGpuInstance {
-                    center: p.pos.to_array(),
-                    size,
-                    color: p.color,
-                    life_ratio: ratio,
-                    kind: p.kind as u32,
-                    seed: p.seed,
-                };
-                match p.kind {
-                    ParticleKind::Smoke | ParticleKind::Dust => self.smoke_insts.push(inst),
-                    _ => self.glow_insts.push(inst),
-                }
             }
         }
     }
@@ -2085,13 +2240,257 @@ fn push_decal_quad(
     ]);
 }
 
-fn push_recessed_basin(
+const SIDE_NORTH: u8 = 1;
+const SIDE_SOUTH: u8 = 2;
+const SIDE_WEST: u8 = 4;
+const SIDE_EAST: u8 = 8;
+const SIDE_ALL: u8 = SIDE_NORTH | SIDE_SOUTH | SIDE_WEST | SIDE_EAST;
+
+/// Exact 6-plane Gribb-Hartmann world-space camera frustum for WebGPU `[0..1]` depth clip space.
+pub struct ViewFrustum {
+    planes: [Vec4; 6],
+}
+
+impl ViewFrustum {
+    pub fn from_view_proj(m: Mat4) -> Self {
+        let r0 = m.row(0);
+        let r1 = m.row(1);
+        let r2 = m.row(2);
+        let r3 = m.row(3);
+        let raw = [
+            r3 + r0, // Left
+            r3 - r0, // Right
+            r3 + r1, // Bottom
+            r3 - r1, // Top
+            r2,      // Near (wgpu z >= 0)
+            r3 - r2, // Far
+        ];
+        let mut planes = [Vec4::ZERO; 6];
+        for (i, p) in raw.into_iter().enumerate() {
+            let len = p.truncate().length();
+            planes[i] = if len > 1e-6 { p / len } else { p };
+        }
+        Self { planes }
+    }
+
+    #[inline]
+    pub fn intersects_aabb(&self, min: Vec3, max: Vec3) -> bool {
+        for p in &self.planes {
+            let px = if p.x >= 0.0 { max.x } else { min.x };
+            let py = if p.y >= 0.0 { max.y } else { min.y };
+            let pz = if p.z >= 0.0 { max.z } else { min.z };
+            if p.x * px + p.y * py + p.z * pz + p.w < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        for p in &self.planes {
+            if p.x * center.x + p.y * center.y + p.z * center.z + p.w < -radius {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[inline]
+fn is_overlay_tile(u: u8) -> bool {
+    is_monster(u)
+        || is_chip(u)
+        || is_key(u)
+        || is_boot(u)
+        || matches!(
+            u,
+            tile::IC_CHIP
+                | tile::BOMB
+                | tile::THIEF
+                | tile::BLOCK
+                | tile::BLOCK_N
+                | tile::BLOCK_W
+                | tile::BLOCK_S
+                | tile::BLOCK_E
+                | tile::CHIP_SPLASH
+                | tile::CHIP_BURNED
+                | tile::CHIP_BOMBED
+                | tile::CHIP_EXIT
+        )
+}
+
+#[inline]
+fn resolved_base_tile(game: &MsccGame, tx: usize, ty: usize) -> u8 {
+    let idx = ty * BOARD_SIZE + tx;
+    let u = game.upper[idx];
+    if is_overlay_tile(u) {
+        game.lower[idx]
+    } else {
+        u
+    }
+}
+
+#[inline]
+fn is_settled_full_wall(game: &MsccGame, fx: &PhysicsFxWorld, tx: usize, ty: usize) -> bool {
+    let idx = ty * BOARD_SIZE + tx;
+    !is_overlay_tile(game.upper[idx]) && fx.wall_heights[idx] >= 0.98
+}
+
+#[inline]
+fn tile_coord_hash(tx: usize, ty: usize) -> u32 {
+    let mut h = (tx as u32).wrapping_mul(0x9E37_79B9) ^ (ty as u32).wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^ (h >> 12)
+}
+
+/// 8-way dihedral symmetry transform (`0°/90°/180°/270°` × mirror) for non-repeating cloned physics!
+#[inline]
+fn dihedral_xz(lx: f32, lz: f32, sym: u32) -> (f32, f32) {
+    let mx = if (sym & 4) != 0 { -lx } else { lx };
+    match sym & 3 {
+        0 => (mx, lz),
+        1 => (-lz, mx),
+        2 => (-mx, -lz),
+        _ => (lz, -mx),
+    }
+}
+
+#[inline]
+fn push_particle_instance(
+    smoke_insts: &mut Vec<ParticleGpuInstance>,
+    glow_insts: &mut Vec<ParticleGpuInstance>,
+    p: Particle,
+    origin: Vec3,
+    sym: u32,
+    scale: f32,
+    seed_offset: f32,
+) -> bool {
+    if smoke_insts.len() + glow_insts.len() >= MAX_PARTICLES {
+        return false;
+    }
+    let ratio = (p.age / p.life).clamp(0.0, 1.0);
+    let size = (p.size_start + (p.size_end - p.size_start) * ratio) * scale;
+    let (rx, rz) = dihedral_xz(p.pos.x, p.pos.z, sym);
+    let inst = ParticleGpuInstance {
+        center: [
+            origin.x + rx * scale,
+            origin.y + p.pos.y * scale,
+            origin.z + rz * scale,
+        ],
+        size,
+        color: p.color,
+        life_ratio: ratio,
+        kind: p.kind as u32,
+        seed: p.seed + seed_offset,
+    };
+    match p.kind {
+        ParticleKind::Smoke | ParticleKind::Dust => smoke_insts.push(inst),
+        _ => glow_insts.push(inst),
+    }
+    true
+}
+
+fn stamp_fire_prototype(
+    smoke_insts: &mut Vec<ParticleGpuInstance>,
+    glow_insts: &mut Vec<ParticleGpuInstance>,
+    bank: &crate::physics_fx::PrototypeFxBank,
+    hash: u32,
+    origin: Vec3,
+    dist2: f32,
+    suppress_smoke: bool,
+) -> bool {
+    if smoke_insts.len() + glow_insts.len() >= MAX_PARTICLES {
+        return false;
+    }
+    let proto = &bank.fire[(hash as usize) & (FIRE_PROTOTYPE_COUNT - 1)];
+    let sym = (hash >> 3) & 7;
+    let base_scale = 0.90 + ((hash >> 6) & 15) as f32 * (0.22 / 15.0);
+    let seed_off = ((hash >> 10) & 63) as f32 * 0.73;
+
+    // Distance LOD prevents 20x billboard overdraw on massive 300-tile fire lakes while keeping close-up fires lush!
+    let (flame_count, spark_count, emit_smoke, lod_scale) = if dist2 < 42.0 {
+        (FIRE_PROTO_FLAMES, FIRE_PROTO_SPARKS, !suppress_smoke, base_scale)
+    } else if dist2 < 125.0 {
+        (4usize, 1usize, false, base_scale * 1.04)
+    } else {
+        (2usize, 0usize, false, base_scale * 1.18)
+    };
+
+    for p in proto.iter().take(flame_count) {
+        if !push_particle_instance(smoke_insts, glow_insts, *p, origin, sym, lod_scale, seed_off) {
+            return true;
+        }
+    }
+    for p in proto.iter().skip(FIRE_PROTO_FLAMES).take(spark_count) {
+        if !push_particle_instance(smoke_insts, glow_insts, *p, origin, sym, base_scale, seed_off) {
+            return true;
+        }
+    }
+    if emit_smoke {
+        let smoke_p = proto[FIRE_PROTO_FLAMES + FIRE_PROTO_SPARKS];
+        let _ = push_particle_instance(
+            smoke_insts,
+            glow_insts,
+            smoke_p,
+            origin,
+            sym,
+            base_scale,
+            seed_off,
+        );
+    }
+    true
+}
+
+fn stamp_portal_prototype(
+    smoke_insts: &mut Vec<ParticleGpuInstance>,
+    glow_insts: &mut Vec<ParticleGpuInstance>,
+    bank: &crate::physics_fx::PrototypeFxBank,
+    hash: u32,
+    origin: Vec3,
+    dist2: f32,
+) -> bool {
+    let proto = &bank.portal[(hash as usize) & (PORTAL_PROTOTYPE_COUNT - 1)];
+    let sym = (hash >> 2) & 7;
+    let seed_off = ((hash >> 8) & 31) as f32 * 1.1;
+    let count = if dist2 < 64.0 { proto.len() } else { 3 };
+    for p in proto.iter().take(count) {
+        if !push_particle_instance(smoke_insts, glow_insts, *p, origin, sym, 1.0, seed_off) {
+            break;
+        }
+    }
+    true
+}
+
+fn stamp_fuse_prototype(
+    smoke_insts: &mut Vec<ParticleGpuInstance>,
+    glow_insts: &mut Vec<ParticleGpuInstance>,
+    bank: &crate::physics_fx::PrototypeFxBank,
+    hash: u32,
+    origin: Vec3,
+    dist2: f32,
+) -> bool {
+    let proto = &bank.fuse[(hash as usize) & (FUSE_PROTOTYPE_COUNT - 1)];
+    let seed_off = ((hash >> 5) & 31) as f32 * 0.9;
+    let count = if dist2 < 64.0 { proto.len() } else { 2 };
+    // Keep fuse tip anchored at bomb's top-right fuse `(0.16, 0.68, -0.04)` (`sym = 0`)
+    for p in proto.iter().take(count) {
+        if !push_particle_instance(smoke_insts, glow_insts, *p, origin, 0, 1.0, seed_off) {
+            break;
+        }
+    }
+    true
+}
+
+fn push_recessed_basin_culled(
     verts: &mut Vec<WorldVertex>,
     x0: f32,
     z0: f32,
     bottom_tile: u8,
     bottom_flag: u32,
     is_2d: bool,
+    side_mask: u8,
 ) {
     if is_2d {
         push_flat_quad(
@@ -2121,60 +2520,71 @@ fn push_recessed_basin(
         tint,
     );
 
+    if side_mask == 0 {
+        return;
+    }
+
     let x1 = x0 + 1.0;
     let z1 = z0 + 1.0;
     let side = LAYER_BASIN_SIDE as u32;
     let c_top = [0.85, 0.88, 0.94, 0.9];
     let c_bot = [0.45, 0.48, 0.54, 0.5];
-    // 4 inward-facing basin walls
-    push_quad_4(
-        verts,
-        [x0, depth, z0],
-        [x1, depth, z0],
-        [x1, 0.0, z0],
-        [x0, 0.0, z0],
-        [0.0, 0.0, 1.0],
-        c_bot,
-        c_top,
-        side,
-        0,
-    );
-    push_quad_4(
-        verts,
-        [x1, depth, z1],
-        [x0, depth, z1],
-        [x0, 0.0, z1],
-        [x1, 0.0, z1],
-        [0.0, 0.0, -1.0],
-        c_bot,
-        c_top,
-        side,
-        0,
-    );
-    push_quad_4(
-        verts,
-        [x0, depth, z1],
-        [x0, depth, z0],
-        [x0, 0.0, z0],
-        [x0, 0.0, z1],
-        [1.0, 0.0, 0.0],
-        c_bot,
-        c_top,
-        side,
-        0,
-    );
-    push_quad_4(
-        verts,
-        [x1, depth, z0],
-        [x1, depth, z1],
-        [x1, 0.0, z1],
-        [x1, 0.0, z0],
-        [-1.0, 0.0, 0.0],
-        c_bot,
-        c_top,
-        side,
-        0,
-    );
+    if (side_mask & SIDE_NORTH) != 0 {
+        push_quad_4(
+            verts,
+            [x0, depth, z0],
+            [x1, depth, z0],
+            [x1, 0.0, z0],
+            [x0, 0.0, z0],
+            [0.0, 0.0, 1.0],
+            c_bot,
+            c_top,
+            side,
+            0,
+        );
+    }
+    if (side_mask & SIDE_SOUTH) != 0 {
+        push_quad_4(
+            verts,
+            [x1, depth, z1],
+            [x0, depth, z1],
+            [x0, 0.0, z1],
+            [x1, 0.0, z1],
+            [0.0, 0.0, -1.0],
+            c_bot,
+            c_top,
+            side,
+            0,
+        );
+    }
+    if (side_mask & SIDE_WEST) != 0 {
+        push_quad_4(
+            verts,
+            [x0, depth, z1],
+            [x0, depth, z0],
+            [x0, 0.0, z0],
+            [x0, 0.0, z1],
+            [1.0, 0.0, 0.0],
+            c_bot,
+            c_top,
+            side,
+            0,
+        );
+    }
+    if (side_mask & SIDE_EAST) != 0 {
+        push_quad_4(
+            verts,
+            [x1, depth, z0],
+            [x1, depth, z1],
+            [x1, 0.0, z1],
+            [x1, 0.0, z0],
+            [-1.0, 0.0, 0.0],
+            c_bot,
+            c_top,
+            side,
+            0,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2255,6 +2665,25 @@ fn push_bevel_box(
     side_layer: u32,
     color: [f32; 4],
 ) {
+    push_bevel_box_culled(
+        verts, x, y, z, w, h, d, top_layer, side_layer, color, SIDE_ALL,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_bevel_box_culled(
+    verts: &mut Vec<WorldVertex>,
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+    h: f32,
+    d: f32,
+    top_layer: u32,
+    side_layer: u32,
+    color: [f32; 4],
+    side_mask: u8,
+) {
     let x1 = x + w;
     let y1 = y + h;
     let z1 = z + d;
@@ -2272,58 +2701,62 @@ fn push_bevel_box(
         top_layer,
         0,
     );
-    // South (+Z)
-    push_quad_4(
-        verts,
-        [x, y, z1],
-        [x1, y, z1],
-        [x1, y1, z1],
-        [x, y1, z1],
-        [0.0, 0.0, 1.0],
-        col_bot,
-        color,
-        side_layer,
-        0,
-    );
-    // North (-Z)
-    push_quad_4(
-        verts,
-        [x1, y, z],
-        [x, y, z],
-        [x, y1, z],
-        [x1, y1, z],
-        [0.0, 0.0, -1.0],
-        col_bot,
-        color,
-        side_layer,
-        0,
-    );
-    // East (+X)
-    push_quad_4(
-        verts,
-        [x1, y, z1],
-        [x1, y, z],
-        [x1, y1, z],
-        [x1, y1, z1],
-        [1.0, 0.0, 0.0],
-        col_bot,
-        color,
-        side_layer,
-        0,
-    );
-    // West (-X)
-    push_quad_4(
-        verts,
-        [x, y, z],
-        [x, y, z1],
-        [x, y1, z1],
-        [x, y1, z],
-        [-1.0, 0.0, 0.0],
-        col_bot,
-        color,
-        side_layer,
-        0,
-    );
+    if (side_mask & SIDE_SOUTH) != 0 {
+        push_quad_4(
+            verts,
+            [x, y, z1],
+            [x1, y, z1],
+            [x1, y1, z1],
+            [x, y1, z1],
+            [0.0, 0.0, 1.0],
+            col_bot,
+            color,
+            side_layer,
+            0,
+        );
+    }
+    if (side_mask & SIDE_NORTH) != 0 {
+        push_quad_4(
+            verts,
+            [x1, y, z],
+            [x, y, z],
+            [x, y1, z],
+            [x1, y1, z],
+            [0.0, 0.0, -1.0],
+            col_bot,
+            color,
+            side_layer,
+            0,
+        );
+    }
+    if (side_mask & SIDE_EAST) != 0 {
+        push_quad_4(
+            verts,
+            [x1, y, z1],
+            [x1, y, z],
+            [x1, y1, z],
+            [x1, y1, z1],
+            [1.0, 0.0, 0.0],
+            col_bot,
+            color,
+            side_layer,
+            0,
+        );
+    }
+    if (side_mask & SIDE_WEST) != 0 {
+        push_quad_4(
+            verts,
+            [x, y, z],
+            [x, y, z1],
+            [x, y1, z1],
+            [x, y1, z],
+            [-1.0, 0.0, 0.0],
+            col_bot,
+            color,
+            side_layer,
+            0,
+        );
+    }
 }
 
 fn push_ice_corner_bumper(verts: &mut Vec<WorldVertex>, x0: f32, z0: f32, t: u8) {
@@ -2554,10 +2987,11 @@ fn gather_dynamic_lights(
     fx: &PhysicsFxWorld,
     chip_pos: Vec3,
     mode: CameraMode,
+    candidates: &mut Vec<(f32, [f32; 4], [f32; 4])>,
 ) -> ([[f32; 4]; MAX_LIGHTS], [[f32; 4]; MAX_LIGHTS], usize) {
     let mut pos_rad = [[0.0f32; 4]; MAX_LIGHTS];
     let mut col_int = [[0.0f32; 4]; MAX_LIGHTS];
-    let mut candidates: Vec<(f32, [f32; 4], [f32; 4])> = Vec::with_capacity(64);
+    candidates.clear();
 
     // 1. Chip's Visor / Adventure Lantern (stronger in 3D Chase & First-Person Dungeon modes!)
     let lantern_int = match mode {
@@ -2580,7 +3014,11 @@ fn gather_dynamic_lights(
         ));
     }
 
-    // 3. Gather nearby Fire tiles, Fireballs, Exits, Teleporters, and IC Chips sorted by distance to Chip
+    // 3. Spatial 3x3-tile Fire Cluster Buckets (11x11 stack grid = zero heap alloc!)
+    // Merges contiguous fire lakes so a 100-tile fire room emits ~9 rich area lights instead of 100 redundant point lights!
+    const FIRE_GRID: usize = 11; // ceil(32 / 3)
+    let mut fire_sectors = [(0u8, 0.0f32, 0.0f32); FIRE_GRID * FIRE_GRID];
+
     for y in 0..BOARD_SIZE {
         for x in 0..BOARD_SIZE {
             let idx = y * BOARD_SIZE + x;
@@ -2592,15 +3030,19 @@ fn gather_dynamic_lights(
             if dist2 > 260.0 {
                 continue;
             }
-            let flicker =
-                0.86 + 0.14 * (fx.time * 11.0 + (x * 5 + y * 9) as f32).sin();
 
-            if u == tile::FIRE || l == tile::FIRE || (tile::FIREBALL_N..=tile::FIREBALL_E).contains(&u)
-            {
+            if u == tile::FIRE || l == tile::FIRE {
+                let sidx = (y / 3) * FIRE_GRID + (x / 3);
+                let slot = &mut fire_sectors[sidx];
+                slot.0 = slot.0.saturating_add(1);
+                slot.1 += wx;
+                slot.2 += wz;
+            } else if (tile::FIREBALL_N..=tile::FIREBALL_E).contains(&u) {
+                let flicker = 0.86 + 0.14 * (fx.time * 11.0 + (x * 5 + y * 9) as f32).sin();
                 candidates.push((
                     dist2,
-                    [wx, 0.65, wz, 4.4],
-                    [1.0, 0.46, 0.10, 1.35 * flicker],
+                    [wx, 0.65, wz, 4.2],
+                    [1.0, 0.46, 0.10, 1.30 * flicker],
                 ));
             } else if u == tile::EXIT || l == tile::EXIT || u == tile::TELEPORT || l == tile::TELEPORT {
                 candidates.push((
@@ -2616,6 +3058,21 @@ fn gather_dynamic_lights(
                 ));
             }
         }
+    }
+
+    for (sidx, &(cnt, sum_x, sum_z)) in fire_sectors.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        let inv = 1.0 / cnt as f32;
+        let cx = sum_x * inv;
+        let cz = sum_z * inv;
+        let dist2 = (cx - chip_pos.x).powi(2) + (cz - chip_pos.z).powi(2);
+        let capped = (cnt.min(9) - 1) as f32;
+        let flicker = 0.88 + 0.12 * (fx.time * 10.5 + (sidx as f32) * 2.3).sin();
+        let radius = 4.4 + capped * 0.34;
+        let intensity = (1.35 + capped * 0.12) * flicker;
+        candidates.push((dist2, [cx, 0.72, cz, radius], [1.0, 0.46, 0.10, intensity]));
     }
 
     candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -2884,5 +3341,32 @@ mod tests {
                 cache: None,
             });
         }
+    }
+
+    #[test]
+    fn test_view_frustum_culling_and_fire_light_clustering() {
+        let eye = Vec3::new(16.5, 8.2, 22.8);
+        let target = Vec3::new(16.5, 0.25, 16.5);
+        let view = mat4_look_at_rh(eye, target, Vec3::Y);
+        let proj = mat4_perspective_wgpu_rh(45.0f32.to_radians(), 1.6, 0.12, 90.0);
+        let frustum = ViewFrustum::from_view_proj(proj * view);
+
+        // Center tile (16, 16) is visible; far corner tiles (0, 0) and (31, 31) are culled!
+        assert!(frustum.intersects_aabb(Vec3::new(15.45, -0.45, 15.45), Vec3::new(17.55, 1.95, 17.55)));
+        assert!(!frustum.intersects_aabb(Vec3::new(-0.55, -0.45, -0.55), Vec3::new(1.55, 1.95, 1.55)));
+        assert!(!frustum.intersects_aabb(Vec3::new(30.45, -0.45, 30.45), Vec3::new(32.55, 1.95, 32.55)));
+
+        // Verify a 9x9 (81-tile) fire lake clusters down to <= 10 Lights (1 visor + 9 3x3 sectors) instead of saturating all 24!
+        let mut game = MsccGame::new(0x1234);
+        for y in 12..21 {
+            for x in 12..21 {
+                game.upper[y * BOARD_SIZE + x] = tile::FIRE;
+            }
+        }
+        let fx = PhysicsFxWorld::new();
+        let mut scratch = Vec::new();
+        let (_pos, _col, count) =
+            gather_dynamic_lights(&game, &fx, Vec3::new(16.5, 0.25, 16.5), CameraMode::Diorama, &mut scratch);
+        assert_eq!(count, 10, "81-tile 9x9 fire lake should cluster into 1 visor + 9 area lights");
     }
 }

@@ -333,14 +333,19 @@ impl BitsBattleEngine {
         for s in sfx_events {
             self.queued_sfx.push(s as u8);
         }
+        let is_3d = self.renderer.settings.edition == EditionMode::Modern3D;
         if !fx_events.is_empty() {
             self.fx
-                .process_events(&fx_events, &self.game.upper, &self.game.lower);
+                .process_events(&fx_events, &self.game.upper, &self.game.lower, is_3d);
         }
 
-        let (cx, cz, _) = self.fx.chip_move.current_pos();
-        self.fx
-            .update(dt * replay_speed.min(2.5), &self.game.upper, &self.game.lower, cx, cz);
+        self.fx.update(
+            dt * replay_speed.min(2.5),
+            &self.game.upper,
+            is_3d,
+            self.renderer.settings.liquids_enabled && self.renderer.settings.camera_mode != CameraMode::TopDown2D,
+            self.renderer.settings.particles_enabled,
+        );
         self.renderer.render(dt, &self.game, &self.fx);
     }
 
@@ -619,8 +624,9 @@ impl BitsBattleEngine {
             self.queued_sfx.push(s as u8);
         }
         if !fx_events.is_empty() {
+            let is_3d = self.renderer.settings.edition == EditionMode::Modern3D;
             self.fx
-                .process_events(&fx_events, &self.game.upper, &self.game.lower);
+                .process_events(&fx_events, &self.game.upper, &self.game.lower, is_3d);
         }
         self.renderer.snap_camera_to_chip(&self.fx);
         self.replay_player = Some(player);
@@ -769,6 +775,7 @@ impl BitsBattleEngine {
                 "\"keys\":[{},{},{},{}],",
                 "\"boots\":[{},{},{},{}],",
                 "\"particles\":{},",
+                "\"clonedPlumes\":{},",
                 "\"debris\":{},",
                 "\"decals\":{}",
                 "}}"
@@ -814,7 +821,8 @@ impl BitsBattleEngine {
             inv.fire_boots > 0,
             inv.ice_skates > 0,
             inv.suction_boots > 0,
-            self.fx.particles.len(),
+            self.renderer.last_particle_instances,
+            self.renderer.last_cloned_plumes,
             self.fx.debris.len(),
             self.fx.decals.len(),
         )
